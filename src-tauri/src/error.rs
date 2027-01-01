@@ -8,6 +8,8 @@ pub enum AppError {
     InvalidInput(&'static str),
     UsernameTaken,
     BadCredentials,
+    NotAuthenticated,
+    VaultExists,
     Internal(String),
 }
 
@@ -17,6 +19,8 @@ impl fmt::Display for AppError {
             Self::InvalidInput(message) => f.write_str(message),
             Self::UsernameTaken => f.write_str("Ese nombre de usuario ya existe."),
             Self::BadCredentials => f.write_str("Usuario o contraseña incorrectos."),
+            Self::NotAuthenticated => f.write_str("Inicia sesión para continuar."),
+            Self::VaultExists => f.write_str("Ya tienes una bóveda en esa carpeta."),
             Self::Internal(detail) => write!(f, "Error interno: {detail}"),
         }
     }

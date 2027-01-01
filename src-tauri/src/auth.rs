@@ -4,11 +4,14 @@ use argon2::{
     Argon2,
     password_hash::{self, PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use rusqlite::{OptionalExtension, ffi::SQLITE_CONSTRAINT_UNIQUE, params};
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use tauri::{State, async_runtime::spawn_blocking};
 
-use crate::{db::Db, error::AppError};
+use crate::{
+    db::{Db, is_unique_violation},
+    error::AppError,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct User {
@@ -26,6 +29,11 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Usuario actual, o error si nadie ha iniciado sesión.
+    pub fn require(&self) -> Result<User, AppError> {
+        self.get().ok_or(AppError::NotAuthenticated)
     }
 
     fn set(&self, user: Option<User>) {
@@ -109,11 +117,7 @@ fn create_user(db: &Db, username: &str, password: &str) -> Result<User, AppError
             id,
             username: username.to_owned(),
         }),
-        Err(rusqlite::Error::SqliteFailure(e, _))
-            if e.extended_code.get() == SQLITE_CONSTRAINT_UNIQUE =>
-        {
-            Err(AppError::UsernameTaken)
-        }
+        Err(e) if is_unique_violation(&e) => Err(AppError::UsernameTaken),
         Err(e) => Err(e.into()),
     }
 }

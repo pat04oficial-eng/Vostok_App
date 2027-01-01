@@ -3,12 +3,13 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ffi::SQLITE_CONSTRAINT_UNIQUE};
 
 use crate::error::AppError;
 
 /// Cambios de esquema en orden. Nunca edites uno ya publicado: añade otro al final.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE users (
         id            INTEGER PRIMARY KEY,
         username      TEXT NOT NULL,
@@ -16,7 +17,18 @@ const MIGRATIONS: &[&str] = &["
         password_hash TEXT NOT NULL,
         created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;
-"];
+    ",
+    "
+    CREATE TABLE vaults (
+        id         INTEGER PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        path       TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE (user_id, path)
+    ) STRICT;
+    ",
+];
 
 /// Conexión compartida a SQLite. Clonarla es barato: todas las copias usan la misma.
 #[derive(Clone)]
@@ -51,6 +63,10 @@ impl Db {
     }
 }
 
+pub fn is_unique_violation(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(e, _) if e.extended_code.get() == SQLITE_CONSTRAINT_UNIQUE)
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), AppError> {
     // IMMEDIATE evita que dos ventanas de la app migren a la vez.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -69,4 +85,33 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
     tx.pragma_update(None, "user_version", MIGRATIONS.len() as u32)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_an_existing_database_without_losing_users() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO users (username, username_key, password_hash) VALUES ('Ana', 'ana', 'x');",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+
+        let (users, vaults, version): (u32, u32, u32) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM vaults),
+                        (SELECT user_version FROM pragma_user_version)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((users, vaults, version), (1, 0, MIGRATIONS.len() as u32));
+    }
 }

@@ -1,6 +1,7 @@
 mod auth;
 mod db;
 mod error;
+mod vaults;
 
 use tauri::Manager;
 
@@ -8,6 +9,7 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -19,7 +21,11 @@ pub fn run() {
             auth::auth_status,
             auth::register,
             auth::login,
-            auth::logout
+            auth::logout,
+            vaults::pick_vault_folder,
+            vaults::list_vaults,
+            vaults::create_vault,
+            vaults::open_vault
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
