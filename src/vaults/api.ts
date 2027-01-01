@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { NoteSettings } from "../nodes/daily";
 
 export type Vault = { id: number; name: string; path: string; available: boolean };
 
@@ -20,6 +21,9 @@ export type VaultState = {
   details?: boolean;
   /** Apartados plegados del panel de detalles. */
   closed?: string[];
+  notes?: NoteSettings;
+  /** Últimos comandos usados desde la lista. */
+  commands?: string[];
 };
 export const vaultState = (vaultId: number) => invoke<VaultState>("vault_state", { vaultId });
 export const saveVaultState = (vaultId: number, state: VaultState) =>

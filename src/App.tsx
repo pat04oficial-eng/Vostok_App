@@ -67,7 +67,13 @@ function App() {
       />
       {vault ? (
         <Suspense>
-          <Workspace key={vault.id} vault={vault} toolbar={tools} leaveRef={leaveVault} />
+          <Workspace
+            key={vault.id}
+            vault={vault}
+            toolbar={tools}
+            leaveRef={leaveVault}
+            onChangeVault={() => void changeVault()}
+          />
         </Suspense>
       ) : (
         <main className="content">

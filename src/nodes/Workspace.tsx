@@ -35,20 +35,27 @@ import {
   type Tag,
   type VaultNode,
 } from "./api";
+import { CommandPalette } from "./CommandPalette";
+import { commandFor, type Command } from "./commands";
+import { dailyPath, fillTemplate, nearbyDaily, NOTE_SETTINGS } from "./daily";
+import { DATE_FORMAT, formatDate, TIME_FORMAT } from "./dates";
 import { DetailsPanel } from "./DetailsPanel";
 import { Documents, type NodeDocument } from "./document";
 import { FileTree } from "./FileTree";
 import type { MapMemory } from "./drawGraph";
 import type { TagColor } from "./MapColors";
 import * as tabs from "./layout";
-import type { Layout, Panes as PanesState, Tab, View } from "./layout";
+import type { Layout, Mode, Panes as PanesState, Tab, View } from "./layout";
 import type { Suggestion } from "./MarkdownEditor";
-import { NodeView, type NodeMemory } from "./NodeView";
+import { NodeView, type NodeActions, type NodeMemory } from "./NodeView";
+import { NoteSettingsDialog } from "./NoteSettingsDialog";
 import { headingPlace } from "./page";
 import { Panes, type PaneActions } from "./Panes";
 import { QuickOpen } from "./QuickOpen";
+import { SearchBox } from "./SearchBox";
 import { SearchResults } from "./SearchResults";
 import { TagList } from "./TagList";
+import { TemplatePicker } from "./TemplatePicker";
 import {
   buildTree,
   compare,
@@ -70,6 +77,7 @@ type Props = {
   toolbar: HTMLElement | null;
   /** Aquí se deja la función que guarda lo pendiente antes de salir de la bóveda. */
   leaveRef: RefObject<() => Promise<boolean>>;
+  onChangeVault: () => void;
 };
 
 type Question = { confirm: string; onConfirm: () => void; body: ReactNode };
@@ -80,6 +88,7 @@ type TabMemory = NodeMemory & { map?: MapMemory };
 const SAVE_STATE_MS = 400;
 const REOPENABLE = 20;
 const RECENT = 20;
+const RECENT_COMMANDS = 5;
 /** Espera para releer las etiquetas y los alias cuando cambia alguna nota. */
 const UPDATE_NAMES_MS = 300;
 /** En ventanas más estrechas, el panel de detalles empieza oculto. */
@@ -93,7 +102,7 @@ const sameContents = (a: Contents, b: Contents) =>
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
-export default function Workspace({ vault, toolbar, leaveRef }: Props) {
+export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: Props) {
   const [contents, setContents] = useState<Contents | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string> | null>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
@@ -104,7 +113,10 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
   const [changes, setChanges] = useState(0);
   const [newId, setNewId] = useState<number | null>(null);
   const [query, setQuery] = useState("");
-  const [quickOpen, setQuickOpen] = useState(false);
+  const [dialog, setDialog] = useState<"notes" | "commands" | "templates" | "settings" | null>(null);
+  const [noteSettings, setNoteSettings] = useState(NOTE_SETTINGS);
+  /** Últimos comandos elegidos en la lista, primero el más reciente. */
+  const [usedCommands, setUsedCommands] = useState<string[]>([]);
   const [knownTags, setKnownTags] = useState<Tag[]>([]);
   const [aliases, setAliases] = useState<Alias[]>([]);
   const [sidebar, setSidebar] = useState<"folders" | "tags">("folders");
@@ -125,6 +137,9 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
   /** Lo último, para las acciones que esperan a Rust: el estado que capturaron ya puede ser viejo. */
   const latest = useRef({ panes, contents, expanded });
   const memory = useRef(new Map<string, TabMemory>());
+  /** Lo que sabe hacer la nota del panel en uso. */
+  const nodeActions = useRef<NodeActions>(null);
+  const openingToday = useRef(false);
   const closed = useRef<Tab[]>([]);
   const opening = useRef(0);
   const restored = useRef(false);
@@ -143,8 +158,18 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
   latest.current.contents = contents;
   latest.current.expanded = expanded;
   /** Lo que se recuerda tal cual. */
-  const view = useRef({ recent, sidebar, colors, sidebarHidden, details, closed: closedSections });
-  view.current = { recent, sidebar, colors, sidebarHidden, details, closed: closedSections };
+  const state = {
+    recent,
+    sidebar,
+    colors,
+    sidebarHidden,
+    details,
+    closed: closedSections,
+    notes: noteSettings,
+    commands: usedCommands,
+  };
+  const view = useRef(state);
+  view.current = state;
 
   const fail = (e: unknown) => setMessage(String(e));
 
@@ -193,7 +218,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     return true;
   }
 
-  /** Relee la carpeta, por si los archivos cambiaron con otro programa. */
+  /** Relee la carpeta, por si los archivos cambiaron con otro programa, y devuelve lo que hay. */
   async function refresh() {
     if (!(await flush())) return;
     const next = await syncVault(vault.id);
@@ -204,6 +229,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     update((layout) => tabs.keepNodes(layout, (nodeId) => ids.has(nodeId)));
     documents.discard(documents.ids().filter((nodeId) => !ids.has(nodeId)));
     await documents.reload();
+    return next;
   }
 
   /** La primera vez, deja la bóveda como estaba la última vez que se usó. */
@@ -223,6 +249,8 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     setSidebarHidden(state.sidebarHidden ?? false);
     setDetails((details) => state.details ?? details);
     setClosedSections(state.closed ?? []);
+    setNoteSettings(state.notes ?? NOTE_SETTINGS);
+    setUsedCommands(state.commands ?? []);
     setRecent((state.recent ?? []).map((path) => ids.get(path)).filter((id) => id !== undefined));
   }
 
@@ -409,16 +437,60 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     else addTab(tabs.newTab(view, active.mode));
   }
 
-  async function create(folder: string, title: string | null) {
+  async function create(folder: string, title: string | null, content = "") {
     setMessage(null);
     try {
-      const created = await createNode(vault.id, folder, title);
+      const created = await createNode(vault.id, folder, title, content);
       await refresh();
       setQuery("");
       setNewId(title === null ? created.id : null);
       await open(created.id, false, created.path);
       const tab = tabs.focusedTab(latest.current.panes);
       if (nodeIn(tab) === created.id) update((layout) => tabs.setMode(layout, tab.id, "edit"));
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  /** Abre la nota diaria de hoy. La primera vez la crea, con su plantilla. */
+  async function openToday() {
+    if (openingToday.current) return;
+    openingToday.current = true;
+    const { daily } = noteSettings;
+    const now = new Date();
+    const path = dailyPath(daily, now);
+    const title = nameOf(path).replace(/\.md$/, "");
+    try {
+      // Puede haberla creado otro programa.
+      const all = nodeAt(nodes, path) ? nodes : (await refresh())?.nodes;
+      if (!all) return;
+      const today = nodeAt(all, path);
+      if (today) return await open(today.id, false, today.path);
+      const template = daily.template ? nodeAt(all, daily.template) : undefined;
+      const text = template && (await documents.load(template.id)).getText();
+      await create(parentOf(path), title, text && fillTemplate(text, title, now));
+      if (daily.template && !template) {
+        setMessage(`No se encuentra la plantilla «${daily.template}». Elige otra en los ajustes de notas diarias.`);
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      openingToday.current = false;
+    }
+  }
+
+  function openNearbyDaily(step: 1 | -1) {
+    const paths = nodes?.map(({ path }) => path) ?? [];
+    const path = nearbyDaily(paths, noteSettings.daily, currentNode?.path ?? "", step);
+    const node = path && nodeAt(nodes, path);
+    if (node) void open(node.id);
+    else setMessage(step < 0 ? "No hay ninguna nota diaria anterior." : "No hay ninguna nota diaria posterior.");
+  }
+
+  async function insertTemplate(template: VaultNode) {
+    try {
+      const text = (await documents.load(template.id)).getText();
+      nodeActions.current?.insertNote(fillTemplate(text, currentNode?.title ?? "", new Date()));
     } catch (e) {
       fail(e);
     }
@@ -445,12 +517,17 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     }
   }
 
-  /** Mueve o renombra, y avisa si algún enlace no se pudo actualizar. */
-  async function reorganize(change: () => Promise<Moved>) {
+  /** Mueve o renombra lo que hay en `from`, y avisa si algún enlace no se pudo actualizar. */
+  async function reorganize(from: string, change: () => Promise<Moved>) {
     setMessage(null);
     try {
       if (!(await flush())) return null;
       const moved = await change();
+      const follow = (path: string) => relocated(path, from, moved.path);
+      setNoteSettings(({ daily, templates }) => ({
+        daily: { ...daily, folder: follow(daily.folder), template: follow(daily.template) },
+        templates: follow(templates),
+      }));
       await refresh();
       if (moved.notUpdated.length > 0) {
         setMessage(`No se pudieron actualizar todos los enlaces en: ${moved.notUpdated.join(", ")}.`);
@@ -463,13 +540,14 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
   }
 
   async function renameOpenNode(nodeId: number, title: string) {
-    const moved = await reorganize(() => renameNode(vault.id, nodeId, title));
+    const node = nodesById.get(nodeId);
+    const moved = node && (await reorganize(node.path, () => renameNode(vault.id, nodeId, title)));
     if (moved) setNewId(null);
-    return moved !== null;
+    return Boolean(moved);
   }
 
   async function changeFolder(path: string, change: () => Promise<Moved>) {
-    const moved = await reorganize(change);
+    const moved = await reorganize(path, change);
     if (!moved) return;
     setExpanded((current) => new Set([...(current ?? [])].map((open) => relocated(open, path, moved.path))));
     expand(parentOf(moved.path));
@@ -483,7 +561,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
 
   async function move({ node, folder }: Row, into: string) {
     if (!node) return changeFolder(folder, () => moveFolder(vault.id, folder, into));
-    if (await reorganize(() => moveNode(vault.id, node.id, into))) {
+    if (await reorganize(node.path, () => moveNode(vault.id, node.id, into))) {
       expand(into);
       setActiveKey(nodeKey(node.id));
     }
@@ -594,66 +672,110 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     rows.find(({ key }) => key === activeKey)?.folder ??
     (currentId !== undefined && activeKey === nodeKey(currentId) ? parentOf(nodesById.get(currentId)?.path ?? "") : "");
 
-  /** Atajos de teclado. Devuelve `false` si la tecla no es ninguno. */
-  function shortcut(e: KeyboardEvent) {
-    const key = e.key.toLowerCase();
-    if (e.altKey) {
-      if (e.ctrlKey || e.metaKey || e.shiftKey) return false;
-      if (key === "arrowleft") void travel(current, tabs.goBack);
-      else if (key === "arrowright") void travel(current, tabs.goForward);
-      else return false;
-      return true;
-    }
-    if (!e.ctrlKey && !e.metaKey) return false;
+  const currentNode = currentId === undefined ? undefined : nodesById.get(currentId);
+
+  /** Una ventana avisa de que se cerró cuando quizá ya se pidió otra. */
+  const closeDialog = () => setDialog((open) => (open === dialog ? null : open));
+
+  /** Todo lo que se puede hacer ahora mismo, con su atajo. */
+  function commands(): Command[] {
     const group = tabs.focusedGroup(panes);
-    switch (e.shiftKey ? `mayús+${key}` : key) {
-      case "e":
-        update((layout) => tabs.setMode(layout, current.id, current.mode === "read" ? "edit" : "read"));
-        return true;
-      case "o":
-        setQuickOpen(true);
-        return true;
-      case "mayús+f":
-        // Oculta no puede recibir el cursor.
-        flushSync(() => setSidebarHidden(false));
-        search.current!.focus();
-        search.current!.select();
-        return true;
-      case "mayús+b":
-        setSidebarHidden(!sidebarHidden);
-        return true;
-      case "mayús+l":
-        setDetails(!details);
-        return true;
-      case "n":
-        void create(activeFolder, null);
-        return true;
-      case "t":
-        addTab(tabs.newTab(undefined, current.mode));
-        return true;
-      case "w":
-        void closeTabs(current);
-        return true;
-      case "mayús+t":
-        reopenTab();
-        return true;
-      case "mayús+d":
-        split("right", current);
-        return true;
-      case "tab":
-      case "mayús+tab": {
-        const at = group.tabs.indexOf(current) + (e.shiftKey ? -1 : 1);
-        activate(group.tabs[(at + group.tabs.length) % group.tabs.length].id);
-        return true;
-      }
-      default:
-        return false;
-    }
+    const others = group.tabs.filter(({ id }) => id !== current.id);
+    const node = nodeIn(current) === undefined ? undefined : currentNode;
+    const actions = nodeActions.current;
+    const now = () => new Date();
+    const setMode = (mode: Mode) => update((layout) => tabs.setMode(layout, current.id, mode));
+    const step = (by: number) => {
+      const at = group.tabs.indexOf(current) + by;
+      activate(group.tabs[(at + group.tabs.length) % group.tabs.length].id);
+    };
+    return [
+      { id: "open", name: "Abrir una nota…", keys: "Ctrl+O", run: () => setDialog("notes") },
+      { id: "new", name: "Nuevo nodo", keys: "Ctrl+N", run: () => void create(activeFolder, null) },
+      { id: "new-folder", name: "Nueva carpeta", run: () => void addFolder(activeFolder) },
+      { id: "daily", name: "Nota de hoy", keys: "Ctrl+Mayús+H", run: () => void openToday() },
+      { id: "daily-previous", name: "Nota diaria anterior", run: () => openNearbyDaily(-1) },
+      { id: "daily-next", name: "Nota diaria siguiente", run: () => openNearbyDaily(1) },
+      { id: "search", name: "Buscar en las notas", keys: "Ctrl+Mayús+F", run: focusSearch },
+      { id: "map", name: "Mapa de nodos", run: showMap },
+      ...(node && actions && current.mode !== "read"
+        ? [
+            { id: "template", name: "Insertar una plantilla…", run: () => setDialog("templates") },
+            { id: "date", name: "Insertar la fecha", run: () => actions.insert(formatDate(now(), DATE_FORMAT)) },
+            { id: "time", name: "Insertar la hora", run: () => actions.insert(formatDate(now(), TIME_FORMAT)) },
+            { id: "link", name: "Enlazar nodo", run: actions.startLink },
+            { id: "attach", name: "Insertar archivo…", run: actions.attach },
+          ]
+        : []),
+      ...(node && actions && current.mode === "edit"
+        ? [{ id: "property", name: "Añadir propiedad", run: actions.addProperty }]
+        : []),
+      ...(node && actions
+        ? [
+            { id: "edit", name: "Ver la nota para editarla", run: () => setMode("edit") },
+            { id: "source", name: "Ver el código de la nota", run: () => setMode("source") },
+            { id: "read", name: "Ver la nota para leerla", run: () => setMode("read") },
+            { id: "versions", name: "Versiones anteriores de la nota", run: actions.showVersions },
+            { id: "rename", name: "Cambiar el nombre de la nota", run: actions.rename },
+            {
+              id: "move",
+              name: "Mover la nota a…",
+              run: () => askWhereToMove({ key: nodeKey(node.id), depth: 0, folder: parentOf(node.path), node }),
+            },
+            { id: "delete", name: "Eliminar la nota", run: () => askToDeleteNode(node) },
+          ]
+        : []),
+      {
+        id: "toggle-read",
+        name: "Cambiar entre editar y leer",
+        keys: "Ctrl+E",
+        run: () => setMode(current.mode === "read" ? "edit" : "read"),
+      },
+      {
+        id: "tab-new",
+        name: "Pestaña nueva",
+        keys: "Ctrl+T",
+        run: () => addTab(tabs.newTab(undefined, current.mode)),
+      },
+      { id: "tab-close", name: "Cerrar la pestaña", keys: "Ctrl+W", run: () => void closeTabs(current) },
+      ...(others.length > 0
+        ? [{ id: "tab-close-others", name: "Cerrar las demás pestañas", run: () => void closeTabs(...others) }]
+        : []),
+      { id: "tab-reopen", name: "Reabrir la última pestaña cerrada", keys: "Ctrl+Mayús+T", run: reopenTab },
+      { id: "tab-next", name: "Pestaña siguiente", keys: "Ctrl+Tab", run: () => step(1) },
+      { id: "tab-previous", name: "Pestaña anterior", keys: "Ctrl+Mayús+Tab", run: () => step(-1) },
+      { id: "back", name: "Atrás", keys: "Alt+←", run: () => void travel(current, tabs.goBack) },
+      { id: "forward", name: "Adelante", keys: "Alt+→", run: () => void travel(current, tabs.goForward) },
+      { id: "split-right", name: "Dividir a la derecha", keys: "Ctrl+Mayús+D", run: () => split("right", current) },
+      { id: "split-bottom", name: "Dividir hacia abajo", run: () => split("bottom", current) },
+      {
+        id: "sidebar",
+        name: "Mostrar u ocultar la barra lateral",
+        keys: "Ctrl+Mayús+B",
+        run: () => setSidebarHidden(!sidebarHidden),
+      },
+      {
+        id: "details",
+        name: "Mostrar u ocultar los detalles de la nota",
+        keys: "Ctrl+Mayús+L",
+        run: () => setDetails(!details),
+      },
+      { id: "settings", name: "Ajustes de notas diarias y plantillas", run: () => setDialog("settings") },
+      { id: "vault", name: "Cambiar de bóveda", run: onChangeVault },
+      { id: "commands", name: "Comandos", keys: "Ctrl+P", run: () => setDialog("commands") },
+    ];
+  }
+
+  function focusSearch() {
+    // Oculta no puede recibir el cursor.
+    flushSync(() => setSidebarHidden(false));
+    search.current!.focus();
+    search.current!.select();
   }
 
   const search = useRef<HTMLInputElement>(null);
-  const handlers = useRef({ shortcut, leave, refresh, saveState });
-  handlers.current = { shortcut, leave, refresh, saveState };
+  const handlers = useRef({ commands, leave, refresh, saveState });
+  handlers.current = { commands, leave, refresh, saveState };
 
   useEffect(() => {
     leaveRef.current = () => handlers.current.leave();
@@ -663,9 +785,12 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     const onBlur = () => void documents.flush();
     // En la captura, para llegar antes que el editor y que los atajos del propio navegador.
     const onKeyDown = (e: KeyboardEvent) => {
-      if (document.querySelector("dialog[open]") || !handlers.current.shortcut(e)) return;
+      const command = commandFor(e, handlers.current.commands);
+      if (!command) return;
+      // También con una ventana abierta: si no, Ctrl+P imprimiría.
       e.preventDefault();
       e.stopPropagation();
+      if (!document.querySelector("dialog[open]")) command.run();
     };
     window.addEventListener("focus", reload);
     window.addEventListener("blur", onBlur);
@@ -753,7 +878,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
         nodes && (
           <div className="empty">
             <p>{nodes.length === 0 ? "Esta bóveda aún no tiene nodos." : "Elige un nodo o crea uno nuevo."}</p>
-            <p className="hint">Ctrl+O busca por nombre · Ctrl+N crea un nodo</p>
+            <p className="hint">Ctrl+O busca por nombre · Ctrl+N crea un nodo · Ctrl+P muestra todo lo demás</p>
             <p className="path">{vault.path}</p>
           </div>
         )
@@ -763,6 +888,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
       <Loaded key={`${tab.id}/${node.id}`} documents={documents} nodeId={node.id} onError={fail}>
         {(doc) => (
           <NodeView
+            ref={focused ? nodeActions : undefined}
             vault={vault}
             node={node}
             document={doc}
@@ -788,13 +914,22 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     );
   }
 
-  const currentNode = currentId === undefined ? undefined : nodesById.get(currentId);
-
   return (
     <div className="workspace">
       {toolbar &&
         createPortal(
           <>
+            <button
+              type="button"
+              className="icon-button"
+              title="Comandos (Ctrl+P)"
+              aria-label="Comandos"
+              onClick={() => setDialog("commands")}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M5 7l5 5-5 5M12 18h7" />
+              </svg>
+            </button>
             <button
               type="button"
               className="icon-button"
@@ -838,6 +973,17 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
               <path d="M3 19V5h6l2 3h10v11zM12 11v5M9.5 13.5h5" />
             </svg>
           </button>
+          <button
+            type="button"
+            className="icon-button"
+            title="Nota de hoy (Ctrl+Mayús+H)"
+            aria-label="Nota de hoy"
+            onClick={() => void openToday()}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 6h16v14H4zM4 10.5h16M8 3.5V6M16 3.5V6M12 15.3h.01" />
+            </svg>
+          </button>
           <button type="button" className="icon-button" title="Mapa de nodos" aria-label="Mapa" onClick={showMap}>
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M8 7.5l7.5 3M7.5 16l8-3.5" />
@@ -847,22 +993,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
             </svg>
           </button>
         </div>
-        <input
-          ref={search}
-          type="search"
-          placeholder="Buscar en las notas"
-          aria-label="Buscar en las notas"
-          title={'Ctrl+Mayús+F\n"frase exacta"   #etiqueta   -palabra para excluir'}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            const first = document.querySelector<HTMLElement>(".sidebar .results button");
-            if (!first || (e.key !== "ArrowDown" && e.key !== "Enter")) return;
-            e.preventDefault();
-            if (e.key === "Enter") first.click();
-            else first.focus();
-          }}
-        />
+        <SearchBox ref={search} query={query} onQuery={setQuery} />
         <div className="segmented sidebar-views" role="group" aria-label="Ver">
           <button type="button" aria-pressed={sidebar === "folders"} onClick={() => setSidebar("folders")}>
             Carpetas
@@ -947,7 +1078,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
       )}
       {details && !currentNode && <aside className="details" aria-label="Detalles" />}
 
-      {quickOpen && (
+      {dialog === "notes" && (
         <QuickOpen
           nodes={nodes ?? []}
           aliases={aliases}
@@ -955,7 +1086,35 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
           recent={recent.filter((id) => id !== currentId)}
           onOpen={(id, newTab) => void open(id, newTab)}
           onCreate={(title) => void create(activeFolder, title)}
-          onClose={() => setQuickOpen(false)}
+          onClose={closeDialog}
+        />
+      )}
+      {dialog === "commands" && (
+        <CommandPalette
+          commands={commands().filter(({ id }) => id !== "commands")}
+          recent={usedCommands}
+          onRun={({ id, run }) => {
+            setUsedCommands([id, ...usedCommands.filter((used) => used !== id)].slice(0, RECENT_COMMANDS));
+            run();
+          }}
+          onClose={closeDialog}
+        />
+      )}
+      {dialog === "templates" && (
+        <TemplatePicker
+          nodes={nodes ?? []}
+          folder={noteSettings.templates}
+          onChoose={(template) => void insertTemplate(template)}
+          onClose={closeDialog}
+        />
+      )}
+      {dialog === "settings" && (
+        <NoteSettingsDialog
+          settings={noteSettings}
+          nodes={nodes ?? []}
+          folders={contents?.folders ?? []}
+          onSave={setNoteSettings}
+          onClose={closeDialog}
         />
       )}
       {question && (
@@ -966,6 +1125,10 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     </div>
   );
 }
+
+/** Sin distinguir mayúsculas, como los archivos en Windows y Mac. */
+const nodeAt = (nodes: VaultNode[] | undefined, path: string) =>
+  nodes?.find((node) => node.path.toLowerCase() === path.toLowerCase());
 
 const nodeIn = (tab: Tab | undefined) => (tab?.view.kind === "node" ? tab.view.nodeId : undefined);
 

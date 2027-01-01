@@ -40,8 +40,8 @@ export const readNode = (vaultId: number, nodeId: number) =>
   invoke<NodeContent>("read_node", { vaultId, nodeId });
 export const saveNode = (vaultId: number, nodeId: number, content: string, version: string | null) =>
   invoke<SaveResult>("save_node", { vaultId, nodeId, content, version });
-export const createNode = (vaultId: number, folder: string, title: string | null) =>
-  invoke<VaultNode>("create_node", { vaultId, folder, title });
+export const createNode = (vaultId: number, folder: string, title: string | null, content = "") =>
+  invoke<VaultNode>("create_node", { vaultId, folder, title, content });
 export const renameNode = (vaultId: number, nodeId: number, title: string) =>
   invoke<Moved>("rename_node", { vaultId, nodeId, title });
 export const moveNode = (vaultId: number, nodeId: number, folder: string) =>
@@ -61,7 +61,7 @@ export const deleteFolder = (vaultId: number, path: string) =>
   invoke<void>("delete_folder", { vaultId, path });
 
 export const searchNodes = (vaultId: number, query: string) =>
-  invoke<Found>("search_nodes", { vaultId, query });
+  invoke<Found | null>("search_nodes", { vaultId, query });
 export const vaultTags = (vaultId: number) => invoke<Tag[]>("vault_tags", { vaultId });
 /** Para cada nodo con alguna de esas etiquetas, la posición de la primera que lleva. */
 export const taggedNodes = (vaultId: number, tags: string[]) =>

@@ -21,6 +21,22 @@ export const searchable = (text: string) =>
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase();
 
+/**
+ * Cuánto se parecen un nombre y su ruta a lo buscado: menor es mejor, y `null` si no coinciden.
+ * Todo llega ya pasado por `searchable`.
+ */
+export function score(name: string, path: string, words: string[]) {
+  let total = 0;
+  for (const word of words) {
+    const at = name.indexOf(word);
+    if (at === 0) total += name === word ? 0 : 1;
+    else if (at > 0) total += /[\p{L}\p{N}]/u.test(name[at - 1]) ? 3 : 2;
+    else if (path.includes(word)) total += 5;
+    else return null;
+  }
+  return total;
+}
+
 type Folder = { folders: string[]; nodes: VaultNode[] };
 export type Tree = Map<string, Folder>;
 

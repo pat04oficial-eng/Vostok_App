@@ -13,7 +13,7 @@ use crate::{
     links::{Link, key},
     markdown::{self, Heading},
     nodes::{Graph, Node, Workspace, in_parallel, in_vault},
-    search::{Hit, fragments},
+    search::{Hit, MAX_FRAGMENTS, fragments},
 };
 
 const MAX_BACKLINKS: usize = 50;
@@ -114,7 +114,7 @@ impl Workspace {
                 })
                 .map(|(range, _)| (range, 0))
                 .collect();
-            fragments(&text, found)
+            fragments(&text, found, MAX_FRAGMENTS)
         });
         let backlinks = sources
             .into_iter()

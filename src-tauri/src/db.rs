@@ -5,7 +5,7 @@ use std::{
 
 use rusqlite::{Connection, ffi::SQLITE_CONSTRAINT_UNIQUE};
 
-use crate::error::AppError;
+use crate::{error::AppError, search};
 
 /// Cambios de esquema en orden. Nunca edites uno ya publicado: añade otro al final.
 const MIGRATIONS: &[&str] = &[
@@ -128,6 +128,28 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT, WITHOUT ROWID;
     UPDATE nodes SET version = '';
     ",
+    // Una fila por valor: las listas tienen varias, y una propiedad vacía, una sin texto.
+    // `tasks.words` son las palabras de la tarea separadas por espacios, como las deja
+    // `search::word_list`. `position` cuenta desde 0 dentro de la nota.
+    "
+    CREATE TABLE properties (
+        node_id  INTEGER NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+        name_key TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        name     TEXT NOT NULL,
+        value    TEXT NOT NULL,
+        PRIMARY KEY (node_id, name_key, position)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE tasks (
+        node_id  INTEGER NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        done     INTEGER NOT NULL,
+        words    TEXT NOT NULL,
+        PRIMARY KEY (node_id, position)
+    ) STRICT, WITHOUT ROWID;
+    UPDATE nodes SET version = '';
+    ",
 ];
 
 /// Conexión compartida a SQLite. Clonarla es barato: todas las copias usan la misma.
@@ -151,6 +173,7 @@ impl Db {
              PRAGMA foreign_keys = ON;",
         )?;
         migrate(&mut conn)?;
+        search::add_functions(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 

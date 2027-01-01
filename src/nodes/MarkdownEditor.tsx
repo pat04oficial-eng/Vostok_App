@@ -22,9 +22,12 @@ import { plainProperties } from "./editor/properties";
 import { redraw, updateFocus } from "./editor/reveal";
 import { syntax } from "./editor/syntax";
 import { follow, type LinkActions } from "./page";
+import { readProperties } from "./properties";
 
 export type EditorHandle = {
   insert: (text: string) => void;
+  /** Como `insert`, pero nunca entre las propiedades del principio. */
+  insertBelowProperties: (text: string) => void;
   /** Escribe `[[]]` y abre la lista de nodos. */
   startLink: () => void;
   focus: () => void;
@@ -252,11 +255,19 @@ export function MarkdownEditor(props: Props) {
     shown.current = { formatted, revision };
   }, [formatted, revision]);
 
+  function insert(text: string) {
+    const editor = view.current!;
+    editor.dispatch(editor.state.replaceSelection(text), { scrollIntoView: true });
+    editor.focus();
+  }
+
   useImperativeHandle(ref, () => ({
-    insert(text) {
+    insert,
+    insertBelowProperties(text) {
       const editor = view.current!;
-      editor.dispatch(editor.state.replaceSelection(text), { scrollIntoView: true });
-      editor.focus();
+      const { end } = readProperties(editor.state.doc.toString());
+      if (editor.state.selection.main.from < end) editor.dispatch({ selection: { anchor: end } });
+      insert(text);
     },
     startLink() {
       const editor = view.current!;

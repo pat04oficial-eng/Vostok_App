@@ -16,7 +16,7 @@ const SEARCH_AFTER_MS = 80;
 
 /** Notas que contienen lo buscado, en el nombre o en el texto. */
 export function SearchResults({ vaultId, query, revision, currentId, onOpen, onError }: Props) {
-  const [found, setFound] = useState<Found | null>(null);
+  const [found, setFound] = useState<Found | null>();
 
   useEffect(() => {
     let current = true;
@@ -29,7 +29,8 @@ export function SearchResults({ vaultId, query, revision, currentId, onOpen, onE
     };
   }, [vaultId, query, revision]);
 
-  if (!found) return <div className="results" />;
+  if (found === undefined) return <div className="results" />;
+  if (!found) return <p className="hint results">Sigue escribiendo qué buscar.</p>;
   if (found.hits.length === 0) return <p className="hint results">No hay notas con «{query.trim()}».</p>;
 
   return (

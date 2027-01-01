@@ -5,6 +5,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
+    io::Write,
     path::PathBuf,
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -149,17 +150,19 @@ pub async fn save_node(
     .await
 }
 
-/// Sin `title` crea "Sin título", "Sin título 2"… Si falta la carpeta, también la crea.
+/// Sin `title` crea "Sin título", "Sin título 2"… Si falta la carpeta, también la crea. Sin
+/// `content` queda vacío.
 #[tauri::command]
 pub async fn create_node(
     vault_id: i64,
     folder: String,
     title: Option<String>,
+    content: Option<String>,
     db: State<'_, Db>,
     session: State<'_, Session>,
 ) -> Result<Node, AppError> {
     in_vault(db, session, vault_id, move |vault| {
-        vault.create(&folder, title.as_deref())
+        vault.create(&folder, title.as_deref(), &content.unwrap_or_default())
     })
     .await
 }
@@ -479,12 +482,12 @@ impl Workspace {
         Ok(Indexed::new(path, &version, content.to_owned()))
     }
 
-    fn create(&self, folder: &str, title: Option<&str>) -> Result<Node, AppError> {
+    fn create(&self, folder: &str, title: Option<&str>, content: &str) -> Result<Node, AppError> {
         let _files = lock_files();
         let title = title.map(files::validate_title).transpose()?;
         let folder = self.ensure_folder(folder)?;
         if let Some(title) = title {
-            return self.create_named(&folder, title);
+            return self.create_named(&folder, title, content);
         }
         let mut number = 1;
         loop {
@@ -492,18 +495,24 @@ impl Workspace {
                 1 => "Sin título".to_owned(),
                 n => format!("Sin título {n}"),
             };
-            match self.create_named(&folder, &title) {
+            match self.create_named(&folder, &title, content) {
                 Err(AppError::NodeExists) => number += 1,
                 result => return result,
             }
         }
     }
 
-    fn create_named(&self, folder: &str, title: &str) -> Result<Node, AppError> {
+    fn create_named(&self, folder: &str, title: &str, content: &str) -> Result<Node, AppError> {
         let path = files::join(folder, &format!("{title}.md"));
         let file = self.root.join(&path);
         match File::create_new(&file) {
-            Ok(_) => {}
+            Ok(mut created) => {
+                if let Err(e) = created.write_all(content.as_bytes()) {
+                    drop(created);
+                    let _ = fs::remove_file(&file);
+                    return Err(e.into());
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(AppError::NodeExists);
             }
@@ -514,7 +523,7 @@ impl Workspace {
             index(
                 conn,
                 self.vault_id,
-                &Indexed::new(&path, &version, String::new()),
+                &Indexed::new(&path, &version, content.to_owned()),
             )
         })?;
         Ok(Node {
@@ -803,6 +812,27 @@ fn index(conn: &Connection, vault_id: i64, file: &Indexed) -> rusqlite::Result<i
     for (key, alias) in &file.mentions.aliases {
         insert.execute(params![id, key, alias])?;
     }
+    conn.prepare_cached("DELETE FROM properties WHERE node_id = ?1")?
+        .execute([id])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT OR IGNORE INTO properties (node_id, name_key, position, name, value)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (name, values) in &file.mentions.properties {
+        let name_key = key(name);
+        let values = values.iter().map(String::as_str);
+        for (position, value) in values.enumerate() {
+            insert.execute(params![id, name_key, position as i64, name, value])?;
+        }
+    }
+    conn.prepare_cached("DELETE FROM tasks WHERE node_id = ?1")?
+        .execute([id])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO tasks (node_id, position, done, words) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (position, (done, words)) in file.mentions.tasks.iter().enumerate() {
+        insert.execute(params![id, position as i64, done, words])?;
+    }
     conn.prepare_cached(
         "INSERT OR REPLACE INTO node_text (rowid, title, body) VALUES (?1, ?2, ?3)",
     )?
@@ -896,23 +926,36 @@ pub mod tests {
     }
 
     #[test]
+    fn creates_notes_with_content() {
+        let (vault, dir) = vault("con-contenido");
+        put(&dir, "Plan.md", "");
+        let plan = vault.sync().unwrap().nodes.remove(0);
+        let text = "Ve a [[Plan]]";
+        let today = vault.create("2027/01", Some("02"), text).unwrap();
+        assert_eq!(today.path, "2027/01/02.md");
+        assert_eq!(vault.read(today.id).unwrap().content, text);
+        assert_eq!(vault.backlinks(plan.id).unwrap(), [today]);
+        assert!(!vault.sync().unwrap().changed);
+    }
+
+    #[test]
     fn creates_a_file_per_node() {
         let (vault, dir) = vault("nodo-crear");
-        let idea = vault.create("", Some("  Gran idea ")).unwrap();
+        let idea = vault.create("", Some("  Gran idea "), "").unwrap();
         assert_eq!(
             (idea.title.as_str(), idea.path.as_str()),
             ("Gran idea", "Gran idea.md")
         );
         assert_eq!(text(&dir, "Gran idea.md"), "");
 
-        assert_eq!(vault.create("", None).unwrap().title, "Sin título");
-        assert_eq!(vault.create("", None).unwrap().title, "Sin título 2");
+        assert_eq!(vault.create("", None, "").unwrap().title, "Sin título");
+        assert_eq!(vault.create("", None, "").unwrap().title, "Sin título 2");
         assert!(matches!(
-            vault.create("", Some("GRAN IDEA")),
+            vault.create("", Some("GRAN IDEA"), ""),
             Err(AppError::NodeExists)
         ));
         assert!(matches!(
-            vault.create("", Some("a/b")),
+            vault.create("", Some("a/b"), ""),
             Err(AppError::InvalidInput(_))
         ));
 
@@ -926,8 +969,8 @@ pub mod tests {
     #[test]
     fn saves_and_links_nodes() {
         let (vault, dir) = vault("nodo-enlazar");
-        let a = vault.create("", Some("A")).unwrap();
-        let b = vault.create("", Some("B")).unwrap();
+        let a = vault.create("", Some("A"), "").unwrap();
+        let b = vault.create("", Some("B"), "").unwrap();
         write(&vault, &a, "Hola [[b]] y [[No existe]] y [[A]]");
 
         assert_eq!(text(&dir, "A.md"), "Hola [[b]] y [[No existe]] y [[A]]");
@@ -935,7 +978,7 @@ pub mod tests {
         assert_eq!(titles(&vault.backlinks(b.id).unwrap()), ["A"]);
 
         // El enlace pendiente aparece solo al crear el nodo que faltaba.
-        vault.create("", Some("No existe")).unwrap();
+        vault.create("", Some("No existe"), "").unwrap();
         assert_eq!(edges(&vault), [edge("A", "B"), edge("A", "No existe")]);
 
         write(&vault, &a, "Sin enlaces");
@@ -948,14 +991,14 @@ pub mod tests {
         put(&dir, "Arte/Índice.md", "[[Plan]]");
         put(&dir, "Casa/Índice.md", "[[Plan]] y [[Arte/Plan]]");
         vault.sync().unwrap();
-        let arte = vault.create("arte", Some("Plan")).unwrap();
-        let casa = vault.create("Casa", Some("Plan")).unwrap();
+        let arte = vault.create("arte", Some("Plan"), "").unwrap();
+        let casa = vault.create("Casa", Some("Plan"), "").unwrap();
         assert_eq!(
             arte.path, "Arte/Plan.md",
             "respeta el nombre real de la carpeta"
         );
         assert!(matches!(
-            vault.create("Arte", Some("plan")),
+            vault.create("Arte", Some("plan"), ""),
             Err(AppError::NodeExists)
         ));
 
@@ -969,9 +1012,9 @@ pub mod tests {
         assert_eq!(edges(&vault).len(), 3);
 
         // Al abrir un enlace pendiente a una carpeta nueva, también se crea la carpeta.
-        let new = vault.create("Nueva/Sub", Some("Hoja")).unwrap();
+        let new = vault.create("Nueva/Sub", Some("Hoja"), "").unwrap();
         assert_eq!(new.path, "Nueva/Sub/Hoja.md");
-        assert!(vault.create("../fuera", Some("Hoja")).is_err());
+        assert!(vault.create("../fuera", Some("Hoja"), "").is_err());
         assert_eq!(vault.sync().unwrap().folders.len(), 4);
     }
 
@@ -999,7 +1042,7 @@ pub mod tests {
     #[test]
     fn never_overwrites_changes_made_outside() {
         let (vault, dir) = vault("nodo-conflicto");
-        let node = vault.create("", Some("A")).unwrap();
+        let node = vault.create("", Some("A"), "").unwrap();
         let opened = vault.read(node.id).unwrap();
         put(&dir, "A.md", "escrito con otro programa");
 
@@ -1072,8 +1115,8 @@ pub mod tests {
     #[test]
     fn deletes_nodes() {
         let (vault, dir) = vault("nodo-borrar");
-        let a = vault.create("", Some("A")).unwrap();
-        let b = vault.create("", Some("B")).unwrap();
+        let a = vault.create("", Some("A"), "").unwrap();
+        let b = vault.create("", Some("B"), "").unwrap();
         write(&vault, &a, "[[B]]");
         vault.delete(b.id).unwrap();
         assert!(!dir.0.join("B.md").exists());
@@ -1109,7 +1152,7 @@ pub mod tests {
     #[test]
     fn other_vaults_are_out_of_reach() {
         let (vault, dir) = vault("nodo-ajeno");
-        let node = vault.create("", Some("A")).unwrap();
+        let node = vault.create("", Some("A"), "").unwrap();
         let other = Workspace {
             db: vault.db.clone(),
             vault_id: 2,

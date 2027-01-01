@@ -171,6 +171,26 @@ export function addProperty(text: string, name: string, value: Value) {
   return end > 0 ? replace(text, close, close, entry) : `---\n${entry}---\n${text.replace(/^\uFEFF/, "")}`;
 }
 
+/**
+ * Añade a `text` las propiedades de `source` que no tenga o que tenga vacías. Las listas que están
+ * en las dos se juntan.
+ */
+export function mergeProperties(text: string, source: string) {
+  let missing = "";
+  for (const { from, to, ...property } of readProperties(source).list) {
+    const same = readProperties(text).list.find(({ name }) => name.toLowerCase() === property.name.toLowerCase());
+    const written = source.slice(from, to);
+    if (!same) missing += written;
+    else if (same.type === "list" && property.type === "list") {
+      const value = [...new Set([...same.value, ...property.value])];
+      if (value.length > same.value.length) text = setProperty(text, same, { type: "list", value });
+    } else if (same.type !== "checkbox" && same.value.length === 0) text = replace(text, same.from, same.to, written);
+  }
+  if (!missing) return text;
+  const { end, close } = readProperties(text);
+  return end > 0 ? replace(text, close, close, missing) : `---\n${missing}---\n${text.replace(/^\uFEFF/, "")}`;
+}
+
 /** Quita una propiedad, y el bloque si era lo único que tenía. */
 export function removeProperty(text: string, { from, to }: Property) {
   const rest = replace(text, from, to, "");

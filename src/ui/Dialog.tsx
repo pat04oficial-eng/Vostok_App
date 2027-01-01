@@ -4,12 +4,14 @@ type Props = {
   /** Texto del botón que confirma. */
   confirm: string;
   onConfirm: () => void;
+  /** Falta algo para poder confirmar. */
+  disabled?: boolean;
   onClose: () => void;
   children: ReactNode;
 };
 
 /** Pregunta que bloquea la ventana hasta responderla. Se abre al montarse. */
-export function Dialog({ confirm, onConfirm, onClose, children }: Props) {
+export function Dialog({ confirm, onConfirm, disabled, onClose, children }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => dialog.current!.showModal(), []);
 
@@ -21,7 +23,7 @@ export function Dialog({ confirm, onConfirm, onClose, children }: Props) {
           <button type="button" onClick={() => dialog.current!.close()}>
             Cancelar
           </button>
-          <button className="primary" onClick={onConfirm}>
+          <button className="primary" disabled={disabled} onClick={onConfirm}>
             {confirm}
           </button>
         </div>

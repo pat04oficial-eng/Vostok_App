@@ -44,23 +44,24 @@ pub enum Written<'a> {
     File(&'a str),
 }
 
-/// Las propiedades del principio de la nota, entre dos líneas `---`, y dónde empieza el resto.
+/// Dónde están las propiedades del principio de la nota, entre dos líneas `---`, y dónde empieza
+/// el resto.
 /// Más abajo, `---` es una línea de separación como en cualquier Markdown.
-fn split(text: &str) -> (&str, usize) {
+pub fn split(text: &str) -> (Range<usize>, usize) {
     let start = text.len() - text.trim_start_matches('\u{feff}').len();
     let mut lines = text[start..].split_inclusive('\n');
     let Some(first) = lines.next().filter(|line| line.trim_end() == "---") else {
-        return ("", start);
+        return (start..start, start);
     };
     let open = start + first.len();
     let mut at = open;
     for line in lines {
         if line.trim_end() == "---" {
-            return (&text[open..at], at + line.len());
+            return (open..at, at + line.len());
         }
         at += line.len();
     }
-    ("", start)
+    (start..start, start)
 }
 
 /// Lee una nota sin sus propiedades.
@@ -83,7 +84,8 @@ fn parse(text: &str) -> impl Iterator<Item = Event<'_>> {
     }))
 }
 
-/// Lo que una nota tiene que interesa a las demás. Sin repetir.
+/// Lo que se guarda de una nota para buscarla y relacionarla. Enlaces, etiquetas y alias, sin
+/// repetir.
 pub struct Mentions {
     /// Enlaces a nodos o archivos.
     pub links: BTreeSet<Link>,
@@ -91,11 +93,15 @@ pub struct Mentions {
     pub tags: BTreeMap<String, String>,
     /// Otros nombres de la nota, con su clave.
     pub aliases: BTreeMap<String, String>,
+    /// Cada propiedad con sus valores: uno vacío si no tiene ninguno.
+    pub properties: Vec<(String, Vec<String>)>,
+    /// Cada tarea: si está hecha y sus palabras, como las deja `search::word_list`.
+    pub tasks: Vec<(bool, String)>,
 }
 
 /// Lo que menciona una nota situada en `folder`.
 pub fn mentions(text: &str, folder: &str) -> Mentions {
-    let (properties, _) = split(text);
+    let properties = &text[split(text).0];
     let mut links = BTreeSet::new();
     let mut found = tags::unique(tags::in_properties(properties));
     let mut literal = Literal::default();
@@ -113,6 +119,24 @@ pub fn mentions(text: &str, folder: &str) -> Mentions {
         links,
         tags: found,
         aliases: tags::unique(properties::values(properties, &["alias", "aliases"])),
+        properties: properties::read(properties)
+            .into_iter()
+            .map(|property| {
+                let mut values: Vec<String> = property
+                    .values
+                    .into_iter()
+                    .map(|range| properties[range].to_owned())
+                    .collect();
+                if values.is_empty() {
+                    values.push(String::new());
+                }
+                (property.name, values)
+            })
+            .collect(),
+        tasks: tasks(text)
+            .into_iter()
+            .map(|task| (task.done, search::word_list(&text[task.text])))
+            .collect(),
     }
 }
 
@@ -490,19 +514,48 @@ pub fn render(text: &str, resolve: impl Fn(Written<'_>) -> Target) -> String {
     output
 }
 
+/// Una casilla `- [ ]`.
+pub struct Task {
+    pub done: bool,
+    /// Lo que va entre los corchetes.
+    mark: Range<usize>,
+    /// Lo que va detrás, hasta el final de la línea.
+    pub text: Range<usize>,
+}
+
+/// Las tareas de una nota, en orden.
+pub fn tasks(text: &str) -> Vec<Task> {
+    // Casi ninguna nota tiene, y así no hay que analizarla.
+    if !["[ ]", "[x]", "[X]"].iter().any(|mark| text.contains(mark)) {
+        return Vec::new();
+    }
+    let (_, body) = split(text);
+    Parser::new_ext(&text[body..], OPTIONS)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            let Event::TaskListMarker(done) = event else {
+                return None;
+            };
+            let start = body + range.start;
+            let open = start + text[start..].find('[')? + 1;
+            let close = open + text[open..].find(']')?;
+            let end = text[close..].find('\n').map_or(text.len(), |at| close + at);
+            let written = text[close + 1..end].trim();
+            let from = end - text[close + 1..end].trim_start().len();
+            Some(Task {
+                done,
+                mark: open..close,
+                text: from..from + written.len(),
+            })
+        })
+        .collect()
+}
+
 /// Cambia la casilla número `index`, contando desde 0. El resto del texto queda igual.
 pub fn toggle_task(text: &str, index: usize) -> Option<String> {
-    let (_, body) = split(text);
-    let (done, start) = Parser::new_ext(&text[body..], OPTIONS)
-        .into_offset_iter()
-        .filter_map(|(event, range)| match event {
-            Event::TaskListMarker(done) => Some((done, body + range.start)),
-            _ => None,
-        })
-        .nth(index)?;
-    let mark = start + text[start..].find('[')? + 1;
-    let end = mark + text[mark..].find(']')?;
-    Some([&text[..mark], if done { " " } else { "x" }, &text[end..]].concat())
+    let Task { done, mark, .. } = tasks(text).into_iter().nth(index)?;
+    let new = if done { " " } else { "x" };
+    Some([&text[..mark.start], new, &text[mark.end..]].concat())
 }
 
 /// Añade un texto con sus etiquetas y direcciones web convertidas en enlaces.

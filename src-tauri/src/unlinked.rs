@@ -14,7 +14,7 @@ use crate::{
     links::{Link, key},
     markdown::{self, Plain},
     nodes::{Node, Workspace, in_parallel, in_vault},
-    search::{Hit, byte_at, fold, fragments, phrase, words},
+    search::{Hit, MAX_FRAGMENTS, byte_at, fold, fragments, phrase, words},
 };
 
 const MAX_HITS: usize = 50;
@@ -190,6 +190,7 @@ impl Workspace {
                 fragments(
                     &text,
                     found.into_iter().map(|(range, _)| (range, 0)).collect(),
+                    MAX_FRAGMENTS,
                 )
             });
             let batch = batch.iter().cloned().zip(found);

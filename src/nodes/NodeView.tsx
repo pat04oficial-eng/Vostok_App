@@ -1,16 +1,29 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type Ref, type RefObject } from "react";
 import type { Vault } from "../vaults/api";
 import { attachFiles, pasteImage, readNode, type Fragment, type Tag, type VaultNode } from "./api";
 import type { NodeDocument, SaveState } from "./document";
 import type { Mode } from "./layout";
 import { MarkdownEditor, type EditorHandle, type EditorMemory, type Suggestion } from "./MarkdownEditor";
 import { MarkdownView } from "./MarkdownView";
+import { mergeProperties, readProperties } from "./properties";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { parentOf } from "./tree";
 import { VersionsDialog } from "./VersionsDialog";
 
 /** Lo que recuerda una pestaña de un nodo mientras no se ve. */
 export type NodeMemory = { editor?: EditorMemory; readerTop?: number };
+
+/** Lo que se le puede pedir a la nota que se está viendo. Lo que escribe, solo al editarla. */
+export type NodeActions = {
+  rename: () => void;
+  showVersions: () => void;
+  addProperty: () => void;
+  startLink: () => void;
+  attach: () => void;
+  insert: (text: string) => void;
+  /** Inserta una nota entera: su texto donde está el cursor y sus propiedades con las demás. */
+  insertNote: (text: string) => void;
+};
 
 const MODES: [Mode, label: string, title: string][] = [
   ["edit", "Editar", "Con formato mientras escribes (Ctrl+E)"],
@@ -19,6 +32,7 @@ const MODES: [Mode, label: string, title: string][] = [
 ];
 
 type Props = {
+  ref?: Ref<NodeActions>;
   vault: Vault;
   node: VaultNode;
   document: NodeDocument;
@@ -45,6 +59,7 @@ type Props = {
 };
 
 export function NodeView({
+  ref,
   vault,
   node,
   document: doc,
@@ -67,6 +82,7 @@ export function NodeView({
 }: Props) {
   const state = useSyncExternalStore(doc.subscribe, doc.getState);
   const editor = useRef<EditorHandle>(null);
+  const title = useRef<HTMLInputElement>(null);
   const [inserting, setInserting] = useState(false);
   const [addingProperty, setAddingProperty] = useState(false);
   const [versions, setVersions] = useState(false);
@@ -89,6 +105,21 @@ export function NodeView({
     }
   }
 
+  const attach = () => void insert(() => attachFiles(vault.id, node.id));
+
+  useImperativeHandle(ref, () => ({
+    rename: () => title.current!.select(),
+    showVersions: () => setVersions(true),
+    addProperty: () => setAddingProperty(true),
+    startLink: () => editor.current!.startLink(),
+    attach,
+    insert: (text) => editor.current!.insert(text),
+    insertNote(text) {
+      editor.current!.insertBelowProperties(text.slice(readProperties(text).end));
+      doc.change(mergeProperties(doc.getText(), text));
+    },
+  }));
+
   async function loadFromDisk() {
     try {
       doc.load(await readNode(vault.id, node.id));
@@ -110,6 +141,7 @@ export function NodeView({
       <header className="node-header">
         <TitleInput
           key={node.title}
+          ref={title}
           title={node.title}
           autoFocus={isNew}
           onRename={onRename}
@@ -182,7 +214,7 @@ export function NodeView({
             <button
               type="button"
               disabled={inserting}
-              onClick={() => void insert(() => attachFiles(vault.id, node.id))}
+              onClick={attach}
             >
               Insertar archivo…
             </button>
@@ -228,18 +260,18 @@ export function NodeView({
 }
 
 type TitleProps = {
+  ref: RefObject<HTMLInputElement | null>;
   title: string;
   autoFocus: boolean;
   onRename: (title: string) => Promise<boolean>;
   onDone: () => void;
 };
 
-function TitleInput({ title, autoFocus, onRename, onDone }: TitleProps) {
+function TitleInput({ ref, title, autoFocus, onRename, onDone }: TitleProps) {
   const [value, setValue] = useState(title);
-  const input = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (autoFocus) input.current?.select();
+    if (autoFocus) ref.current?.select();
   }, []);
 
   async function commit() {
@@ -250,7 +282,7 @@ function TitleInput({ title, autoFocus, onRename, onDone }: TitleProps) {
 
   return (
     <input
-      ref={input}
+      ref={ref}
       className="node-title"
       aria-label="Nombre del nodo"
       value={value}

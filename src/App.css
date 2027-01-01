@@ -368,7 +368,7 @@ header {
 
 .sidebar {
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  grid-template: auto auto auto minmax(0, 1fr) auto / minmax(0, 1fr);
   gap: 10px;
   flex: none;
   width: 250px;
@@ -383,7 +383,7 @@ header {
 .sidebar-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
 }
 
 .sidebar-tools button:not(.icon-button) {
@@ -575,29 +575,101 @@ mark {
   border-radius: 2px;
 }
 
-.quick-open {
+.picker {
   width: min(100% - 48px, 560px);
   margin-top: 12vh;
   padding: 0;
 }
 
-.quick-open > div {
+.picker > div {
   display: grid;
   gap: 8px;
   padding: 12px;
 }
 
-.quick-open .quick-open-list {
+.picker .picker-list {
   height: min(340px, 55vh);
   overflow-y: auto;
 }
 
-.quick-open .tree-row.active {
+.picker .tree-row.active {
   background: var(--hover);
 }
 
-.quick-open .tree-row:hover:not(.active) {
+.picker .tree-row:hover:not(.active) {
   background: transparent;
+}
+
+.picker .tree-row > span {
+  flex: 1;
+}
+
+.picker .picker-empty {
+  grid-area: 2 / 1;
+  padding: 8px;
+}
+
+.picker .picker-list {
+  grid-area: 2 / 1;
+}
+
+kbd {
+  flex: none;
+  padding: 1px 6px;
+  font: inherit;
+  font-size: 0.8rem;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.search-box {
+  position: relative;
+}
+
+.search-filters {
+  position: absolute;
+  /* Por encima de los detalles, que en ventanas estrechas tapan parte de la barra. */
+  z-index: 7;
+  inset: calc(100% + 4px) auto auto 0;
+  display: grid;
+  width: max(100%, 290px);
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.25);
+}
+
+.search-filters button {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 8px;
+  font-weight: 400;
+  border-color: transparent;
+}
+
+.search-filters button:hover {
+  background: var(--hover);
+}
+
+.search-filters span {
+  color: var(--muted);
+}
+
+.note-settings {
+  display: grid;
+  gap: 14px;
+}
+
+.note-settings h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.note-settings p {
+  margin: -8px 0 0;
 }
 
 .drag-label,
@@ -1600,8 +1672,12 @@ dialog .hint {
     width: 210px;
   }
 
-  .sidebar-tools button:not(.icon-button) {
-    padding-inline: 8px;
+  .sidebar-tools {
+    flex-wrap: wrap;
+  }
+
+  .sidebar-tools .primary {
+    flex-basis: 100%;
   }
 
   .versions-body {
