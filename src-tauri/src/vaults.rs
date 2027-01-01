@@ -5,7 +5,7 @@ use std::{
 
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
-use tauri::{State, WebviewWindow, async_runtime::spawn_blocking};
+use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::{
@@ -33,6 +33,10 @@ impl Vault {
             path: row.get(2)?,
             available: false,
         })
+    }
+
+    pub fn folder(&self) -> PathBuf {
+        PathBuf::from(&self.path)
     }
 
     fn check_folder(mut self) -> Self {
@@ -79,23 +83,36 @@ pub async fn list_vaults(
 pub async fn create_vault(
     name: String,
     path: String,
+    app: AppHandle,
     db: State<'_, Db>,
     session: State<'_, Session>,
 ) -> Result<Vault, AppError> {
     let user = session.require()?;
     let db = db.inner().clone();
-    spawn_blocking(move || create(&db, user.id, &name, &path)).await?
+    let vault = spawn_blocking(move || create(&db, user.id, &name, &path)).await??;
+    allow_images(&app, &vault)?;
+    Ok(vault)
 }
 
 #[tauri::command]
 pub async fn open_vault(
     id: i64,
+    app: AppHandle,
     db: State<'_, Db>,
     session: State<'_, Session>,
 ) -> Result<Vault, AppError> {
     let user = session.require()?;
     let db = db.inner().clone();
-    spawn_blocking(move || open(&db, user.id, id)).await?
+    let vault = spawn_blocking(move || open(&db, user.id, id)).await??;
+    allow_images(&app, &vault)?;
+    Ok(vault)
+}
+
+/// Permite a la interfaz mostrar las imágenes de esta carpeta, y de ninguna otra.
+fn allow_images(app: &AppHandle, vault: &Vault) -> Result<(), AppError> {
+    Ok(app
+        .asset_protocol_scope()
+        .allow_directory(&vault.path, true)?)
 }
 
 fn find_all(db: &Db, user_id: i64) -> Result<Vec<Vault>, AppError> {
@@ -130,7 +147,7 @@ fn create(db: &Db, user_id: i64, name: &str, path: &str) -> Result<Vault, AppErr
     }
 }
 
-fn open(db: &Db, user_id: i64, id: i64) -> Result<Vault, AppError> {
+pub fn open(db: &Db, user_id: i64, id: i64) -> Result<Vault, AppError> {
     let vault = db
         .with(|conn| {
             conn.query_row(
@@ -187,27 +204,7 @@ fn path_to_string(path: PathBuf) -> Result<String, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Carpeta temporal que se borra al terminar la prueba.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("vostok-{name}-{}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn path(&self) -> &str {
-            self.0.to_str().unwrap()
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::files::tests::TempDir;
 
     fn db_with_users() -> Db {
         let db = Db::in_memory().unwrap();

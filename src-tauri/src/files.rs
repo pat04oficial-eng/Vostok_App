@@ -1,0 +1,350 @@
+//! Operaciones sobre los archivos de una bóveda. Las rutas internas son siempre relativas
+//! a la bóveda y usan `/`, para que sirvan igual en Windows y en Mac.
+
+use std::{
+    collections::HashMap,
+    fs::{self, File, Metadata},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use percent_encoding::percent_decode_str;
+
+use crate::error::AppError;
+
+/// Carpeta de la bóveda donde se copian las imágenes y documentos insertados.
+pub const ATTACHMENTS: &str = "adjuntos";
+
+const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"];
+
+/// Formatos que se abren directamente con su programa. El resto solo se muestra en su
+/// carpeta, para que un clic en una nota ajena nunca ejecute un programa.
+const DOCUMENTS: &[&str] = &[
+    "pdf", "txt", "md", "csv", "rtf", "epub", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt",
+    "ods", "odp", "mp3", "wav", "ogg", "flac", "m4a", "mp4", "mov", "mkv", "webm", "avi", "zip",
+    "psd", "ai", "blend", "obj", "fbx", "glb", "gltf", "stl",
+];
+
+fn has_extension(path: &str, extensions: &[&str]) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extensions.iter().any(|e| e.eq_ignore_ascii_case(extension)))
+}
+
+pub fn is_image(path: &str) -> bool {
+    has_extension(path, IMAGES)
+}
+
+pub fn opens_directly(path: &str) -> bool {
+    is_image(path) || has_extension(path, DOCUMENTS)
+}
+
+/// Comprueba que un nombre de nodo sirva como archivo en Windows y Mac y dentro de `[[...]]`.
+pub fn validate_title(title: &str) -> Result<&str, AppError> {
+    const RESERVED: &[&str] = &["con", "prn", "aux", "nul"];
+    let title = title.trim();
+    let device = title
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let is_port = ["com", "lpt"].iter().any(|prefix| {
+        device
+            .strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit()))
+    });
+
+    if !(1..=120).contains(&title.chars().count()) {
+        return Err(AppError::InvalidInput(
+            "El nombre del nodo debe tener entre 1 y 120 caracteres.",
+        ));
+    }
+    if title
+        .chars()
+        .any(|c| c.is_control() || r#"<>:"/\|?*[]#^"#.contains(c))
+    {
+        return Err(AppError::InvalidInput(
+            r#"El nombre del nodo no puede contener < > : " / \ | ? * [ ] # ^"#,
+        ));
+    }
+    if title.starts_with('.')
+        || title.ends_with('.')
+        || RESERVED.contains(&device.as_str())
+        || is_port
+    {
+        return Err(AppError::InvalidInput(
+            "Ese nombre no se puede usar para un archivo. Prueba con otro.",
+        ));
+    }
+    Ok(title)
+}
+
+/// Huella de un archivo para saber si cambió fuera de Vostok.
+pub fn version(metadata: &Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{modified}-{}", metadata.len())
+}
+
+/// Huella del archivo, o `None` si no existe.
+pub fn current_version(path: &Path) -> io::Result<Option<String>> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(version(&metadata))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Todos los `.md` de la bóveda con su huella. Omite carpetas ocultas (`.git`,
+/// `.obsidian`…) y no sigue accesos directos.
+pub fn scan(root: &Path) -> io::Result<HashMap<String, String>> {
+    let mut found = HashMap::new();
+    let mut pending = vec![(root.to_path_buf(), String::new())];
+
+    while let Some((dir, prefix)) = pending.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if prefix.is_empty() => return Err(e),
+            // Una subcarpeta sin permiso no debe impedir abrir la bóveda.
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = format!("{prefix}{name}");
+            if metadata.is_dir() {
+                pending.push((entry.path(), format!("{path}/")));
+            } else if metadata.is_file() && has_extension(&name, &["md"]) {
+                found.insert(path, version(&metadata));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Escribe en un archivo temporal y lo intercambia, para que un corte de luz o un disco
+/// lleno nunca dejen el nodo a medias.
+pub fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+    let temporary = path.with_file_name(format!(".vostok-{}.tmp", std::process::id()));
+    let result = File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(content)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Guarda `source` en la carpeta de adjuntos sin sobrescribir nada y devuelve su ruta.
+pub fn attach(root: &Path, name: &str, source: &mut impl io::Read) -> io::Result<String> {
+    let folder = root.join(ATTACHMENTS);
+    fs::create_dir_all(&folder)?;
+
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let mut number = 1;
+    let (name, path, mut file) = loop {
+        let candidate = match number {
+            1 => name.to_owned(),
+            n => format!("{stem} {n}{extension}"),
+        };
+        let path = folder.join(&candidate);
+        match File::create_new(&path) {
+            Ok(file) => break (candidate, path, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            Err(e) => return Err(e),
+        }
+    };
+
+    if let Err(e) = io::copy(source, &mut file) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(format!("{ATTACHMENTS}/{name}"))
+}
+
+/// Carpeta que contiene un archivo: `sub/nodo.md` → `sub`.
+pub fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Ruta dentro de la bóveda a la que apunta un enlace relativo escrito en una nota de
+/// `folder`. `None` si es absoluto, lleva protocolo o sale de la bóveda.
+pub fn resolve(folder: &str, link: &str) -> Option<String> {
+    let link = link.split(['#', '?']).next().unwrap_or_default();
+    let link = percent_decode_str(link).decode_utf8().ok()?;
+    if link.is_empty() || link.starts_with('/') || link.contains([':', '\\', '\0']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    for part in link.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Ruta real de un archivo de la bóveda. Falla si no existe o si queda fuera de ella,
+/// por ejemplo a través de un acceso directo.
+pub fn locate(root: &Path, path: &str) -> Option<PathBuf> {
+    let root = dunce::canonicalize(root).ok()?;
+    let file = dunce::canonicalize(root.join(path)).ok()?;
+    (file.starts_with(&root) && file.is_file()).then_some(file)
+}
+
+/// Markdown que inserta `path` en una nota situada en `folder`.
+pub fn markdown_for(folder: &str, path: &str) -> String {
+    let depth = folder.split('/').filter(|part| !part.is_empty()).count();
+    let mut link = "../".repeat(depth);
+    for c in path.chars() {
+        if c.is_ascii_control() || " \"<>`#?%()\\{}|^[]".contains(c) {
+            link.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            link.push(c);
+        }
+    }
+
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (mark, text) = if is_image(path) {
+        ("!", name.rsplit_once('.').map_or(name, |(stem, _)| stem))
+    } else {
+        ("", name)
+    };
+    let text = text
+        .replace('\\', r"\\")
+        .replace('[', r"\[")
+        .replace(']', r"\]");
+    format!("{mark}[{text}]({link})")
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Carpeta temporal que se borra al terminar la prueba.
+    pub struct TempDir(pub PathBuf);
+
+    impl TempDir {
+        pub fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vostok-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dunce::canonicalize(dir).unwrap())
+        }
+
+        pub fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validates_titles() {
+        for good in [
+            "Idea",
+            " Año 2027 ",
+            "v1.2",
+            "Común",
+            "Console",
+            "a_b (c) & d",
+        ] {
+            assert!(validate_title(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "", "  ", "a/b", r"a\b", "a:b", "¿qué?", "[x]", "a#b", "a|b", "..", ".oculto", "fin.",
+            "CON", "nul.txt", "com1", "LPT9", "a\nb",
+        ] {
+            assert!(validate_title(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resolves_links_only_inside_the_vault() {
+        assert_eq!(
+            resolve("", "adjuntos/mi%20foto.png").as_deref(),
+            Some("adjuntos/mi foto.png")
+        );
+        assert_eq!(resolve("a/b", "../c.pdf#pag=2").as_deref(), Some("a/c.pdf"));
+        for outside in [
+            "../x",
+            "/etc/passwd",
+            "C:/x",
+            "file:///x",
+            r"..\x",
+            "%2e%2e/x",
+            "",
+            "#a",
+        ] {
+            assert_eq!(resolve("", outside), None, "{outside}");
+        }
+    }
+
+    #[test]
+    fn markdown_points_back_to_the_attachment() {
+        for (folder, path) in [
+            ("", "adjuntos/mi foto (1).png"),
+            ("sub/otra", "adjuntos/100% [final] #2.pdf"),
+            ("", "adjuntos/año ñ.docx"),
+        ] {
+            let markdown = markdown_for(folder, path);
+            let link = markdown
+                .rsplit_once("](")
+                .unwrap()
+                .1
+                .strip_suffix(')')
+                .unwrap();
+            assert_eq!(resolve(folder, link).as_deref(), Some(path), "{markdown}");
+        }
+        assert!(markdown_for("", "adjuntos/a.png").starts_with("![a]("));
+        assert!(markdown_for("", "adjuntos/a.pdf").starts_with("[a.pdf]("));
+    }
+
+    #[test]
+    fn attaching_never_overwrites() {
+        let dir = TempDir::new("adjuntar");
+        let first = attach(&dir.0, "foto.png", &mut &b"uno"[..]).unwrap();
+        let second = attach(&dir.0, "foto.png", &mut &b"dos"[..]).unwrap();
+        assert_eq!(
+            [first.as_str(), second.as_str()],
+            ["adjuntos/foto.png", "adjuntos/foto 2.png"]
+        );
+        assert_eq!(fs::read(dir.0.join(first)).unwrap(), b"uno");
+        assert_eq!(fs::read(dir.0.join(second)).unwrap(), b"dos");
+    }
+
+    #[test]
+    fn only_known_documents_open_directly() {
+        assert!(opens_directly("a.PDF") && opens_directly("a.png"));
+        for program in ["a.exe", "a.bat", "a.lnk", "a.ps1", "a.html", "a"] {
+            assert!(!opens_directly(program), "{program}");
+        }
+    }
+}

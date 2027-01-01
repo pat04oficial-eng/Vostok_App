@@ -28,6 +28,27 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE (user_id, path)
     ) STRICT;
     ",
+    // `path` es relativa a la bóveda. `target_key` es el nombre enlazado en minúsculas:
+    // puede no existir todavía como nodo.
+    "
+    CREATE TABLE nodes (
+        id        INTEGER PRIMARY KEY,
+        vault_id  INTEGER NOT NULL REFERENCES vaults (id) ON DELETE CASCADE,
+        path      TEXT NOT NULL,
+        title     TEXT NOT NULL,
+        title_key TEXT NOT NULL,
+        version   TEXT NOT NULL,
+        UNIQUE (vault_id, path)
+    ) STRICT;
+    CREATE INDEX nodes_by_title ON nodes (vault_id, title_key);
+
+    CREATE TABLE links (
+        source_id  INTEGER NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+        target_key TEXT NOT NULL,
+        PRIMARY KEY (source_id, target_key)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX links_by_target ON links (target_key);
+    ",
 ];
 
 /// Conexión compartida a SQLite. Clonarla es barato: todas las copias usan la misma.

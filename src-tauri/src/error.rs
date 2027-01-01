@@ -10,6 +10,9 @@ pub enum AppError {
     BadCredentials,
     NotAuthenticated,
     VaultExists,
+    NodeExists,
+    NodeNotFound,
+    Files(String),
     Internal(String),
 }
 
@@ -21,6 +24,14 @@ impl fmt::Display for AppError {
             Self::BadCredentials => f.write_str("Usuario o contraseña incorrectos."),
             Self::NotAuthenticated => f.write_str("Inicia sesión para continuar."),
             Self::VaultExists => f.write_str("Ya tienes una bóveda en esa carpeta."),
+            Self::NodeExists => f.write_str("Ya existe un nodo con ese nombre."),
+            Self::NodeNotFound => f.write_str("Ese nodo ya no existe."),
+            Self::Files(detail) => {
+                write!(
+                    f,
+                    "No se pudo acceder a los archivos de la bóveda: {detail}"
+                )
+            }
             Self::Internal(detail) => write!(f, "Error interno: {detail}"),
         }
     }
@@ -37,6 +48,12 @@ impl Serialize for AppError {
 impl From<rusqlite::Error> for AppError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Internal(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Files(error.to_string())
     }
 }
 

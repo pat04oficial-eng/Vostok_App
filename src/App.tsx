@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { getAuthStatus, logout, type AuthStatus } from "./auth/api";
 import { AuthScreen } from "./auth/AuthScreen";
 import { TopBar } from "./TopBar";
@@ -6,16 +6,25 @@ import type { Vault } from "./vaults/api";
 import { VaultScreen } from "./vaults/VaultScreen";
 import "./App.css";
 
+// El editor solo se carga al abrir una bóveda: así el inicio sigue siendo inmediato.
+const Workspace = lazy(() => import("./nodes/Workspace"));
+
 function App() {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [vault, setVault] = useState<Vault | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const leaveVault = useRef<() => Promise<boolean>>(async () => true);
 
   useEffect(() => {
     getAuthStatus().then(setStatus, (e) => setError(String(e)));
   }, []);
 
+  async function changeVault() {
+    if (await leaveVault.current()) setVault(null);
+  }
+
   async function closeSession() {
+    if (!(await leaveVault.current())) return;
     try {
       await logout();
       setVault(null);
@@ -51,21 +60,20 @@ function App() {
       <TopBar
         username={status.user.username}
         vaultName={vault?.name}
-        onChangeVault={() => setVault(null)}
+        onChangeVault={() => void changeVault()}
         onLogout={() => void closeSession()}
       />
-      <main className="content">
-        {vault ? (
-          <div className="empty">
-            <p>Los archivos de esta bóveda se guardan en:</p>
-            <p className="path">{vault.path}</p>
-          </div>
-        ) : (
+      {vault ? (
+        <Suspense>
+          <Workspace key={vault.id} vault={vault} leaveRef={leaveVault} />
+        </Suspense>
+      ) : (
+        <main className="content">
           <section className="card wide">
             <VaultScreen onOpen={setVault} />
           </section>
-        )}
-      </main>
+        </main>
+      )}
     </div>
   );
 }

@@ -1,6 +1,9 @@
 mod auth;
 mod db;
 mod error;
+mod files;
+mod markdown;
+mod nodes;
 mod vaults;
 
 use tauri::Manager;
@@ -25,7 +28,19 @@ pub fn run() {
             vaults::pick_vault_folder,
             vaults::list_vaults,
             vaults::create_vault,
-            vaults::open_vault
+            vaults::open_vault,
+            nodes::sync_vault,
+            nodes::read_node,
+            nodes::save_node,
+            nodes::create_node,
+            nodes::rename_node,
+            nodes::delete_node,
+            nodes::vault_graph,
+            nodes::node_backlinks,
+            nodes::render_node,
+            nodes::attach_files,
+            nodes::paste_image,
+            nodes::open_attachment
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
