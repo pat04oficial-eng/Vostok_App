@@ -3,12 +3,15 @@ mod context;
 mod db;
 mod error;
 mod files;
+mod history;
 mod links;
 mod markdown;
 mod nodes;
+mod properties;
 mod search;
 mod tags;
 mod tree;
+mod unlinked;
 mod vaults;
 
 use tauri::Manager;
@@ -44,6 +47,11 @@ pub fn run() {
             nodes::vault_graph,
             context::node_context,
             context::outline,
+            context::linked_outline,
+            context::find_section,
+            history::node_versions,
+            history::compare_version,
+            history::keep_version,
             nodes::render_node,
             nodes::render_parts,
             nodes::toggle_task,
@@ -53,6 +61,9 @@ pub fn run() {
             search::search_nodes,
             tags::vault_tags,
             tags::tagged_nodes,
+            unlinked::vault_aliases,
+            unlinked::unlinked_mentions,
+            unlinked::link_mention,
             tree::rename_node,
             tree::move_node,
             tree::create_folder,

@@ -13,7 +13,13 @@ use pulldown_cmark::{
 };
 use serde::Serialize;
 
-use crate::{files, links::Link, tags};
+use percent_encoding::percent_decode_str;
+
+use crate::{
+    files,
+    links::{Link, key},
+    properties, search, tags,
+};
 
 const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
@@ -83,9 +89,11 @@ pub struct Mentions {
     pub links: BTreeSet<Link>,
     /// Etiquetas, con su clave.
     pub tags: BTreeMap<String, String>,
+    /// Otros nombres de la nota, con su clave.
+    pub aliases: BTreeMap<String, String>,
 }
 
-/// Enlaces y etiquetas de una nota situada en `folder`.
+/// Lo que menciona una nota situada en `folder`.
 pub fn mentions(text: &str, folder: &str) -> Mentions {
     let (properties, _) = split(text);
     let mut links = BTreeSet::new();
@@ -101,7 +109,11 @@ pub fn mentions(text: &str, folder: &str) -> Mentions {
         }
         links.extend(link(event, folder));
     }
-    Mentions { links, tags: found }
+    Mentions {
+        links,
+        tags: found,
+        aliases: tags::unique(properties::values(properties, &["alias", "aliases"])),
+    }
 }
 
 /// El destino de un enlace escrito en una nota situada en `folder`.
@@ -165,6 +177,91 @@ pub fn outline(text: &str) -> Vec<Heading> {
         }
     }
     headings
+}
+
+/// El título al que lleva `#Apartado` o `#Apartado#Dentro`, y su posición entre todos. Sirven
+/// tanto el título como está escrito como su forma en las direcciones web: `#mi-apartado`.
+pub fn find_section(text: &str, section: &str) -> Option<(usize, Heading)> {
+    let simple =
+        |text: &str| -> Vec<String> { search::words(text).map(|(_, word)| key(word)).collect() };
+    let headings = outline(text);
+    let mut found: Option<usize> = None;
+    for name in section
+        .split('#')
+        .map(simple)
+        .filter(|name| !name.is_empty())
+    {
+        // Lo que va detrás se busca solo dentro del apartado anterior.
+        let (first, above) = found.map_or((0, 0), |at| (at + 1, headings[at].level));
+        let inside = headings[first..]
+            .iter()
+            .take_while(|heading| heading.level > above);
+        let at = first
+            + inside
+                .map(|h| simple(&h.text))
+                .position(|text| text == name)?;
+        found = Some(at);
+    }
+    let at = found?;
+    headings.into_iter().nth(at).map(|heading| (at, heading))
+}
+
+/// Un tramo de texto corriente, donde se puede escribir un enlace.
+pub struct Plain {
+    pub range: Range<usize>,
+    /// En una tabla, la barra de `[[nota|alias]]` se escribe `\|`.
+    pub in_table: bool,
+}
+
+/// Lo que no es código, fórmula, enlace, dirección web, etiqueta ni propiedad.
+pub fn plain(text: &str) -> Vec<Plain> {
+    let (_, body) = split(text);
+    let mut literal = Literal::default();
+    let mut in_table = false;
+    let mut runs: Vec<Plain> = Vec::new();
+    for (event, range) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(_)) => in_table = true,
+            Event::End(TagEnd::Table) => in_table = false,
+            _ => {}
+        }
+        if literal.follow(&event) || !matches!(event, Event::Text(_)) {
+            continue;
+        }
+        let range = body + range.start..body + range.end;
+        match runs.last_mut() {
+            // El analizador parte el texto donde hay un signo que pudo ser formato.
+            Some(last) if last.range.end == range.start => last.range.end = range.end,
+            _ => runs.push(Plain { range, in_table }),
+        }
+    }
+
+    let mut free = Vec::new();
+    for Plain { range, in_table } in runs {
+        let run = &text[range.clone()];
+        let mut taken: Vec<Range<usize>> = find_urls(run)
+            .chain(tags::find(run).into_iter().map(|(range, _)| range))
+            .collect();
+        taken.sort_by_key(|range| range.start);
+        let mut at = range.start;
+        for taken in taken {
+            let (start, end) = (range.start + taken.start, range.start + taken.end);
+            if start > at {
+                free.push(Plain {
+                    range: at..start,
+                    in_table,
+                });
+            }
+            at = at.max(end);
+        }
+        if at < range.end {
+            free.push(Plain {
+                range: at..range.end,
+                in_table,
+            });
+        }
+    }
+    free
 }
 
 /// Sigue si se está dentro de código o de un enlace, donde `#algo` no es una etiqueta.
@@ -303,7 +400,7 @@ fn inline_destination(source: &str, dest: &str) -> Option<Range<usize>> {
 /// solo se aceptan enlaces web, de correo o a archivos de la propia bóveda.
 ///
 /// La interfaz completa lo que depende de ella usando estos atributos:
-/// `data-node` (abrir nodo), `data-new` (crear nodo), `data-url` (abrir web), `data-file`
+/// `data-node` (abrir nodo, por el apartado `data-section`), `data-new` (crear nodo), `data-url` (abrir web), `data-file`
 /// (abrir o mostrar archivo) y `data-tag` (buscar etiqueta). Las casillas salen en el mismo orden
 /// que cuenta `toggle_task`. `resolve` busca el destino de cada enlace a la bóveda.
 pub fn render(text: &str, resolve: impl Fn(Written<'_>) -> Target) -> String {
@@ -332,8 +429,9 @@ pub fn render(text: &str, resolve: impl Fn(Written<'_>) -> Target) -> String {
                     LinkType::WikiLink { .. } => wiki_link(&dest_url, &resolve),
                     LinkType::Email => url_link(&format!("mailto:{dest_url}")),
                     _ if is_web(&dest_url) => url_link(&dest_url),
+                    _ if dest_url.starts_with('#') => section_link(&dest_url, &resolve),
                     _ => match resolve(Written::File(&dest_url)) {
-                        Target::Node(id) => node_link(id),
+                        Target::Node(id) => node_link(id, &dest_url),
                         Target::File(path) => file_link(&path),
                         Target::Missing => ("<span>".into(), "</span>"),
                     },
@@ -473,10 +571,10 @@ fn wiki_name(dest: &str) -> &str {
 fn wiki_link(dest: &str, resolve: &impl Fn(Written<'_>) -> Target) -> (String, &'static str) {
     let name = wiki_name(dest);
     if name.is_empty() {
-        return ("<span>".into(), "</span>");
+        return section_link(dest, resolve);
     }
     match resolve(Written::Wiki(name)) {
-        Target::Node(id) => node_link(id),
+        Target::Node(id) => node_link(id, dest),
         Target::File(path) => file_link(&path),
         Target::Missing => (
             format!(
@@ -488,9 +586,24 @@ fn wiki_link(dest: &str, resolve: &impl Fn(Written<'_>) -> Target) -> (String, &
     }
 }
 
-fn node_link(id: i64) -> (String, &'static str) {
+/// Enlace a un apartado de la propia nota.
+fn section_link(dest: &str, resolve: &impl Fn(Written<'_>) -> Target) -> (String, &'static str) {
+    match resolve(Written::Wiki("")) {
+        Target::Node(id) if dest.contains('#') => node_link(id, dest),
+        _ => ("<span>".into(), "</span>"),
+    }
+}
+
+/// `dest` es el destino como está escrito, del que solo importa el apartado.
+fn node_link(id: i64, dest: &str) -> (String, &'static str) {
+    let section = dest.split_once('#').map_or("", |(_, section)| section);
+    let section = percent_decode_str(section).decode_utf8_lossy();
+    let section = match section.trim().trim_end_matches('\\') {
+        "" => String::new(),
+        section => format!(r#" data-section="{}""#, escape(section)),
+    };
     (
-        format!(r##"<a href="#" class="node-link" data-node="{id}">"##),
+        format!(r##"<a href="#" class="node-link" data-node="{id}"{section}>"##),
         "</a>",
     )
 }
@@ -577,7 +690,10 @@ mod tests {
 
     fn html(text: &str) -> String {
         render(text, |link| match link {
-            Written::Wiki("Idea") | Written::File("sub/Idea.md") => Target::Node(7),
+            Written::Wiki("") => Target::Node(1),
+            Written::Wiki("Idea") | Written::File("sub/Idea.md" | "sub/Idea.md#a%20b") => {
+                Target::Node(7)
+            }
             Written::Wiki("foto.png") => Target::File("adjuntos/foto.png".into()),
             Written::Wiki(_) => Target::Missing,
             Written::File(dest) => files::resolve("", dest).map_or(Target::Missing, Target::File),
@@ -786,6 +902,38 @@ mod tests {
         assert!(out.contains(r#"<span class="math math-inline">a_1 &lt; b</span>"#));
         assert!(out.contains(r#"<span class="math math-display">"#));
         assert!(out.contains(r"\frac{1}{2}"));
+    }
+
+    #[test]
+    fn links_to_sections() {
+        let out = html(
+            "[[Idea#Uno]] [[Idea#Uno#Dos|x]] [[#Aquí \"]] [a](#aqu%C3%AD) [b](sub/Idea.md#a%20b) [[Idea]] [c](#)",
+        );
+        for section in [
+            r#"data-node="7" data-section="Uno">"#,
+            r#"data-node="7" data-section="Uno#Dos">x<"#,
+            r#"data-node="1" data-section="Aquí &quot;">"#,
+            r#"data-node="1" data-section="aquí">a<"#,
+            r#"data-node="7" data-section="a b">b<"#,
+            r#"data-node="7">Idea<"#,
+            r#"data-node="1">c<"#,
+        ] {
+            assert!(out.contains(section), "falta {section}: {out}");
+        }
+
+        let text =
+            "---\na: 1\n---\n# Mi **idea**: uno\n## Detalle\n# Otra\n## Detalle\n### Más\n## Fin";
+        let found = |section| find_section(text, section).map(|(at, heading)| (at, heading.line));
+        assert_eq!(found("Mi idea: uno"), Some((0, 4)));
+        assert_eq!(found("mi-idea-uno"), Some((0, 4)));
+        assert_eq!(found("detalle"), Some((1, 5)));
+        assert_eq!(found("Otra#Detalle"), Some((3, 7)));
+        assert_eq!(found("Otra#Más"), Some((4, 8)));
+        assert_eq!(found("Detalle#Fin"), None);
+        assert_eq!(
+            (found("^bloque"), found(""), found("##")),
+            (None, None, None)
+        );
     }
 
     #[test]

@@ -23,6 +23,15 @@ export type Found = { hits: Hit[]; more: boolean };
 export type Tag = { name: string; count: number };
 export type Graph = { nodes: VaultNode[]; links: [source: number, target: number][] };
 export type Heading = { level: number; text: string; line: number };
+/** `modifiedAt`: cuándo se escribió ese texto, en milisegundos. */
+export type Version = { id: number; modifiedAt: number };
+/** En los trozos marcados está lo que cambia de la línea. */
+export type ComparedLine = { kind: "same" | "removed" | "added"; parts: Part[] } | { kind: "gap"; count: number };
+export type Comparison = { text: string; lines: ComparedLine[]; more: boolean };
+/** Otro nombre de un nodo. */
+export type Alias = [nodeId: number, alias: string];
+/** Notas que nombran a otra sin enlazarla. `more`: puede haber más. */
+export type Unlinked = { hits: Hit[]; more: boolean };
 /** Lo que rodea a una nota. Las cuentas son del total: puede que no se devuelva todo. */
 export type Context = { backlinks: Hit[]; backlinkCount: number; graph: Graph; neighborCount: number };
 
@@ -61,6 +70,31 @@ export const vaultGraph = (vaultId: number) => invoke<Graph>("vault_graph", { va
 export const nodeContext = (vaultId: number, nodeId: number) =>
   invoke<Context>("node_context", { vaultId, nodeId });
 export const outline = (vaultId: number, content: string) => invoke<Heading[]>("outline", { vaultId, content });
+/** Títulos de la nota a la que lleva `[[written]]` desde ese nodo. */
+export const linkedOutline = (vaultId: number, nodeId: number, written: string) =>
+  invoke<Heading[]>("linked_outline", { vaultId, nodeId, written });
+/** El título al que lleva `#section`, con su posición entre todos. `null` si no está. */
+export const findSection = (vaultId: number, content: string, section: string) =>
+  invoke<[index: number, Heading] | null>("find_section", { vaultId, content, section });
+export const vaultAliases = (vaultId: number) => invoke<Alias[]>("vault_aliases", { vaultId });
+export const unlinkedMentions = (vaultId: number, nodeId: number) =>
+  invoke<Unlinked>("unlinked_mentions", { vaultId, nodeId });
+/** Devuelve `content` con la mención de ese sitio enlazada, o `null` si ya no está ahí. */
+export const linkMention = (
+  vaultId: number,
+  nodeId: number,
+  targetId: number,
+  content: string,
+  { line, from }: Fragment,
+) => invoke<string | null>("link_mention", { vaultId, nodeId, targetId, content, line, from });
+/** De la más reciente a la más antigua. */
+export const nodeVersions = (vaultId: number, nodeId: number) =>
+  invoke<Version[]>("node_versions", { vaultId, nodeId });
+export const compareVersion = (vaultId: number, nodeId: number, versionId: number, content: string) =>
+  invoke<Comparison>("compare_version", { vaultId, nodeId, versionId, content });
+/** Guarda como versión lo que hay ahora en el disco. */
+export const keepVersion = (vaultId: number, nodeId: number) =>
+  invoke<void>("keep_version", { vaultId, nodeId });
 export const renderNode = (vaultId: number, nodeId: number, content: string) =>
   invoke<string>("render_node", { vaultId, nodeId, content });
 /** Varios trozos sueltos, cada uno por su lado. */

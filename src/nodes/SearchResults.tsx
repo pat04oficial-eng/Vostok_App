@@ -40,10 +40,14 @@ export function SearchResults({ vaultId, query, revision, currentId, onOpen, onE
   );
 }
 
-type HitListProps = Pick<Props, "currentId" | "onOpen"> & { hits: Hit[] };
+type HitListProps = Pick<Props, "currentId" | "onOpen"> & {
+  hits: Hit[];
+  /** Botón que acompaña a cada fragmento. */
+  action?: { label: string; disabled: boolean; run: (hit: Hit, fragment: Fragment) => void };
+};
 
 /** Notas con los fragmentos que interesan de cada una. */
-export function HitList({ hits, currentId, onOpen }: HitListProps) {
+export function HitList({ hits, currentId, onOpen, action }: HitListProps) {
   const open = (hit: Hit, fragment?: Fragment) => ({
     onClick: (e: MouseEvent) => onOpen(hit, e.ctrlKey || e.metaKey, fragment),
     onAuxClick: (e: MouseEvent) => e.button === 1 && onOpen(hit, true, fragment),
@@ -57,9 +61,21 @@ export function HitList({ hits, currentId, onOpen }: HitListProps) {
         <small>{parentOf(hit.path)}</small>
       </button>
       {hit.fragments.map((fragment) => (
-        <button type="button" key={fragment.line} className="fragment" {...open(hit, fragment)}>
-          <Marked parts={fragment.parts} />
-        </button>
+        <div key={fragment.line} className="fragment-row">
+          <button type="button" className="fragment" {...open(hit, fragment)}>
+            <Marked parts={fragment.parts} />
+          </button>
+          {action && (
+            <button
+              type="button"
+              className="fragment-action"
+              disabled={action.disabled}
+              onClick={() => action.run(hit, fragment)}
+            >
+              {action.label}
+            </button>
+          )}
+        </div>
       ))}
     </article>
   ));

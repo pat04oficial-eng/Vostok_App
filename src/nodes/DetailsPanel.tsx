@@ -7,13 +7,26 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { nodeContext, outline, type Context, type Fragment, type Heading, type VaultNode } from "./api";
+import {
+  nodeContext,
+  outline,
+  unlinkedMentions,
+  type Context,
+  type Fragment,
+  type Heading,
+  type Hit,
+  type Unlinked,
+  type VaultNode,
+} from "./api";
 import type { NodeDocument } from "./document";
+import { headingPlace } from "./page";
 import { HitList } from "./SearchResults";
 
 const NeighborMap = lazy(() => import("./NeighborMap"));
 
 const UPDATE_AFTER_MS = 200;
+/** Buscar menciones cuesta más: se espera a que se deje de escribir. */
+const UPDATE_MENTIONS_MS = 800;
 
 type Props = {
   vaultId: number;
@@ -27,15 +40,20 @@ type Props = {
   closed: string[];
   onClosed: (closed: string[]) => void;
   onOpen: (nodeId: number, newTab: boolean, path?: string, fragment?: Fragment) => void;
+  /** Convierte en enlace a esta nota una mención de otra. */
+  onLink: (nodeId: number, mention: Fragment) => Promise<void>;
   onError: (e: unknown) => void;
 };
 
 /** Lo que rodea a la nota en uso: sus títulos, las que la enlazan y sus vecinas. */
 export function DetailsPanel(props: Props) {
-  const { vaultId, node, document: doc, revision, slots, closed, onClosed, onOpen, onError } = props;
+  const { vaultId, node, document: doc, revision, slots, closed, onClosed, onOpen, onLink, onError } = props;
   const text = useSyncExternalStore(doc.subscribe, doc.getText);
   const [headings, setHeadings] = useState<Heading[] | null>(null);
   const [context, setContext] = useState<Context | null>(null);
+  const [mentions, setMentions] = useState<Unlinked | null>(null);
+  const [linking, setLinking] = useState(false);
+  const showsMentions = !closed.includes("mentions");
 
   useEffect(() => {
     let current = true;
@@ -59,6 +77,29 @@ export function DetailsPanel(props: Props) {
       clearTimeout(timer);
     };
   }, [revision]);
+
+  useEffect(() => {
+    if (!showsMentions) return;
+    let current = true;
+    const timer = setTimeout(
+      () => unlinkedMentions(vaultId, node.id).then((next) => current && setMentions(next), onError),
+      mentions ? UPDATE_MENTIONS_MS : 0,
+    );
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [revision, node, showsMentions]);
+
+  async function link({ id }: Hit, mention: Fragment) {
+    setLinking(true);
+    await onLink(id, mention);
+    // Las demás menciones de esa línea ya no están en el mismo sitio.
+    await unlinkedMentions(vaultId, node.id).then(setMentions, onError);
+    setLinking(false);
+  }
+
+  const openHit = ({ id, path }: Hit, newTab: boolean, fragment?: Fragment) => onOpen(id, newTab, path, fragment);
 
   const section = (id: string, title: string, content: ReactNode) => (
     <details
@@ -88,13 +129,32 @@ export function DetailsPanel(props: Props) {
         context && (
           <div className="results">
             {context.backlinkCount === 0 && <p className="hint">Ninguna nota enlaza esta.</p>}
-            <HitList
-              hits={context.backlinks}
-              onOpen={({ id, path }, newTab, fragment) => onOpen(id, newTab, path, fragment)}
-            />
+            <HitList hits={context.backlinks} onOpen={openHit} />
             {context.backlinkCount > context.backlinks.length && (
               <p className="hint">Se muestran las primeras {context.backlinks.length}.</p>
             )}
+          </div>
+        ),
+      )}
+      {section(
+        "mentions",
+        mentions && showsMentions
+          ? `Menciones sin enlazar (${mentions.hits.length}${mentions.more ? "+" : ""})`
+          : "Menciones sin enlazar",
+        mentions && (
+          <div className="results">
+            {mentions.hits.length === 0 && (
+              <p className="hint">
+                {mentions.more
+                  ? "La nombran demasiadas notas para revisarlas todas. Las primeras ya la enlazan."
+                  : "Ninguna nota la nombra sin enlazarla."}
+              </p>
+            )}
+            <HitList
+              hits={mentions.hits}
+              onOpen={openHit}
+              action={{ label: "Enlazar", disabled: linking, run: (hit, mention) => void link(hit, mention) }}
+            />
           </div>
         ),
       )}
@@ -133,11 +193,7 @@ const Outline = memo(
             type="button"
             key={i}
             style={{ paddingLeft: 6 + (level - top) * 14 }}
-            onClick={() => {
-              // El cursor queda al final del título.
-              const end = Number.MAX_SAFE_INTEGER;
-              onOpen(node.id, false, node.path, { line, from: end, to: end, parts: [], heading: i });
-            }}
+            onClick={() => onOpen(node.id, false, node.path, headingPlace(line, i))}
           >
             {text || "(sin texto)"}
           </button>

@@ -9,11 +9,12 @@ import {
   type CompletionContext,
 } from "@codemirror/autocomplete";
 import { historyField } from "@codemirror/commands";
+import { syntaxTree } from "@codemirror/language";
 import { Annotation, Compartment, EditorState, Transaction, type StateEffect } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import { minimalSetup } from "codemirror";
 import type { Vault } from "../vaults/api";
-import { renderParts, type Tag } from "./api";
+import { linkedOutline, outline, renderParts, type Heading, type Tag } from "./api";
 import type { NodeDocument } from "./document";
 import { live } from "./editor/live";
 import { Parts } from "./editor/parts";
@@ -31,8 +32,8 @@ export type EditorHandle = {
   reveal: (line: number, from: number, to: number) => void;
 };
 
-/** Nodo que se ofrece al escribir `[[`. */
-export type Suggestion = { title: string; folder: string; insert: string };
+/** Nodo que se ofrece al escribir `[[`, por su nombre o por un alias. */
+export type Suggestion = { title: string; detail: string; insert: string };
 
 /** Cómo quedó un editor al cerrarse: texto, cursor, deshacer y desplazamiento. */
 export type EditorMemory = { state: unknown; scroll: StateEffect<unknown> };
@@ -54,17 +55,38 @@ type Props = {
   onPasteImage: (image: File) => void;
 };
 
-const toCompletion = ({ title, folder, insert }: Suggestion): Completion => ({
+/** Completa el enlace que se está escribiendo y deja el cursor detrás. */
+function completeLink(view: EditorView, written: string, from: number, to: number) {
+  const closed = view.state.sliceDoc(to, to + 2) === "]]";
+  const insert = inTable(view.state, from) ? written.replace("|", "\\|") : written;
+  view.dispatch({
+    changes: { from, to, insert: closed ? insert : `${insert}]]` },
+    selection: { anchor: from + insert.length + 2 },
+    userEvent: "input.complete",
+  });
+}
+
+function inTable(state: EditorState, at: number) {
+  for (let node = syntaxTree(state).resolveInner(at).node; ; node = node.parent) {
+    if (node.name === "Table") return true;
+    if (!node.parent) return false;
+  }
+}
+
+const nodeCompletion = ({ title, detail, insert }: Suggestion): Completion => ({
   label: title,
-  detail: folder,
-  apply(view, _, from, to) {
-    const closed = view.state.sliceDoc(to, to + 2) === "]]";
-    view.dispatch({
-      changes: { from, to, insert: closed ? insert : `${insert}]]` },
-      selection: { anchor: from + insert.length + 2 },
-      userEvent: "input.complete",
-    });
-  },
+  detail,
+  apply: (view, _, from, to) => completeLink(view, insert, from, to),
+});
+
+const headingCompletion = ({ level, text }: Heading, i: number): Completion => ({
+  label: text,
+  detail: "#".repeat(level),
+  // En el orden de la nota.
+  sortText: String(i).padStart(6, "0"),
+  // Estos signos tienen otro significado en un enlace.
+  apply: (view, _, from, to) =>
+    completeLink(view, text.replace(/[#|^[\]\s]+/g, " ").trim(), from, to),
 });
 
 const savedFields = { history: historyField };
@@ -98,10 +120,28 @@ export function MarkdownEditor(props: Props) {
       return (
         typed && {
           from: typed.from + 2,
-          options: latest.current.suggestions.map(toCompletion),
+          options: latest.current.suggestions.map(nodeCompletion),
           validFor: /^[^[\]|#\n]*$/,
         }
       );
+    };
+    const suggestHeadings = async (context: CompletionContext) => {
+      const typed = context.matchBefore(/\[\[[^[\]|#\n]*#[^[\]|\n]*/);
+      if (!typed) return null;
+      const written = typed.text.slice(2, typed.text.indexOf("#")).trim();
+      try {
+        const headings = await (written
+          ? linkedOutline(vault.id, doc.nodeId, written)
+          : outline(vault.id, doc.getText()));
+        return {
+          from: typed.from + typed.text.lastIndexOf("#") + 1,
+          options: headings.filter(({ text }) => text).map(headingCompletion),
+          validFor: /^[^[\]|#\n]*$/,
+        };
+      } catch (e) {
+        latest.current.linkActions.onError(String(e));
+        return null;
+      }
     };
     const suggestTags = (context: CompletionContext) => {
       const typed = context.matchBefore(/(?<![\p{L}\p{N}_/#&-])#[\p{L}\p{N}_/-]+/u);
@@ -136,7 +176,7 @@ export function MarkdownEditor(props: Props) {
       EditorView.lineWrapping,
       syntax,
       closeBrackets(),
-      autocompletion({ override: [suggestNodes, suggestTags], icons: false }),
+      autocompletion({ override: [suggestNodes, suggestHeadings, suggestTags], icons: false }),
       appearance.of(formatted ? withFormat : plainProperties),
       keymap.of([...closeBracketsKeymap, ...completionKeymap]),
       placeholder("Escribe en Markdown. Usa [[ para enlazar otro nodo y $…$ para fórmulas."),

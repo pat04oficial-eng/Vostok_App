@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { VirtualList } from "../ui/VirtualList";
-import type { VaultNode } from "./api";
+import type { Alias, VaultNode } from "./api";
 import { compare, parentOf, searchable } from "./tree";
 
 type Props = {
   nodes: VaultNode[];
+  aliases: Alias[];
   /** Ids de los últimos abiertos, del más reciente al más antiguo. */
   recent: number[];
   onOpen: (nodeId: number, newTab: boolean) => void;
@@ -14,7 +15,7 @@ type Props = {
 
 const ROW_HEIGHT = 34;
 
-/** Menor es mejor. `null`: no coincide. */
+/** Menor es mejor. `null`: no coincide. `title` puede ser también un alias. */
 function score(title: string, path: string, words: string[]) {
   let total = 0;
   for (const word of words) {
@@ -28,24 +29,36 @@ function score(title: string, path: string, words: string[]) {
 }
 
 /** Abre una nota escribiendo parte de su nombre o de su carpeta. */
-export function QuickOpen({ nodes, recent, onOpen, onCreate, onClose }: Props) {
+export function QuickOpen({ nodes, aliases, recent, onOpen, onCreate, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   useEffect(() => dialog.current!.showModal(), []);
 
-  const all = useMemo(
-    () => nodes.map((node) => ({ node, title: searchable(node.title), path: searchable(node.path) })),
-    [nodes],
-  );
+  const all = useMemo(() => {
+    const entry = (node: VaultNode, alias?: string) => ({
+      node,
+      alias,
+      title: searchable(alias ?? node.title),
+      path: searchable(node.path),
+    });
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    return [
+      ...nodes.map((node) => entry(node)),
+      ...aliases.flatMap(([id, alias]) => (byId.has(id) ? [entry(byId.get(id)!, alias)] : [])),
+    ];
+  }, [nodes, aliases]);
   const found = useMemo(() => {
     const words = searchable(query).split(/\s+/).filter(Boolean);
     const order = new Map(recent.map((id, i) => [id, i]));
     const age = (node: VaultNode) => order.get(node.id) ?? Infinity;
-    const matches = all.flatMap(({ node, title, path }) => {
-      const points = score(title, path, words);
-      return points === null ? [] : [{ node, points, length: words.length ? title.length : 0 }];
+    const matches = all.flatMap(({ node, alias, title, path }) => {
+      const points = alias && !words.length ? null : score(title, path, words);
+      if (points === null) return [];
+      // A igual coincidencia, mejor por su nombre que por un alias.
+      return [{ node, alias, points: alias ? points + 0.5 : points, length: words.length ? title.length : 0 }];
     });
+    const seen = new Set<number>();
     return matches
       .sort(
         (a, b) =>
@@ -54,15 +67,15 @@ export function QuickOpen({ nodes, recent, onOpen, onCreate, onClose }: Props) {
           a.length - b.length ||
           compare(a.node.title, b.node.title),
       )
-      .map(({ node }) => node);
+      .filter(({ node }) => !seen.has(node.id) && seen.add(node.id));
   }, [all, query, recent]);
 
   const title = query.trim();
-  const canCreate = title !== "" && !found.some((node) => searchable(node.title) === searchable(title));
+  const canCreate = title !== "" && !found.some(({ node }) => searchable(node.title) === searchable(title));
   const count = found.length + (canCreate ? 1 : 0);
 
   function choose(index: number, newTab: boolean) {
-    const node = found[index];
+    const node = found[index]?.node;
     if (!node && !canCreate) return;
     dialog.current!.close();
     if (node) onOpen(node.id, newTab);
@@ -115,7 +128,8 @@ export function QuickOpen({ nodes, recent, onOpen, onCreate, onClose }: Props) {
           current={active}
         >
           {(index) => {
-            const node: VaultNode | undefined = found[index];
+            const result: (typeof found)[number] | undefined = found[index];
+            const { node, alias } = result ?? {};
             return (
               <div
                 key={node?.id ?? "new"}
@@ -127,8 +141,8 @@ export function QuickOpen({ nodes, recent, onOpen, onCreate, onClose }: Props) {
                 onPointerMove={() => setActive(index)}
                 onClick={(e) => choose(index, e.ctrlKey || e.metaKey)}
               >
-                <span>{node ? node.title : `Crear «${title}»`}</span>
-                {node && <small>{parentOf(node.path)}</small>}
+                <span>{node ? (alias ?? node.title) : `Crear «${title}»`}</span>
+                {node && <small>{alias ? `→ ${node.title}` : parentOf(node.path)}</small>}
               </div>
             );
           }}

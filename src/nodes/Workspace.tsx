@@ -17,14 +17,18 @@ import {
   createNode,
   deleteFolder,
   deleteNode,
+  findSection,
   folderContents,
+  linkMention,
   moveFolder,
   moveNode,
   renameFolder,
   renameNode,
   syncVault,
   taggedNodes,
+  vaultAliases,
   vaultTags,
+  type Alias,
   type Contents,
   type Fragment,
   type Moved,
@@ -40,6 +44,7 @@ import * as tabs from "./layout";
 import type { Layout, Panes as PanesState, Tab, View } from "./layout";
 import type { Suggestion } from "./MarkdownEditor";
 import { NodeView, type NodeMemory } from "./NodeView";
+import { headingPlace } from "./page";
 import { Panes, type PaneActions } from "./Panes";
 import { QuickOpen } from "./QuickOpen";
 import { SearchResults } from "./SearchResults";
@@ -75,7 +80,8 @@ type TabMemory = NodeMemory & { map?: MapMemory };
 const SAVE_STATE_MS = 400;
 const REOPENABLE = 20;
 const RECENT = 20;
-const UPDATE_TAGS_MS = 300;
+/** Espera para releer las etiquetas y los alias cuando cambia alguna nota. */
+const UPDATE_NAMES_MS = 300;
 /** En ventanas más estrechas, el panel de detalles empieza oculto. */
 const DETAILS_FROM_WIDTH = 1100;
 
@@ -100,6 +106,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
   const [query, setQuery] = useState("");
   const [quickOpen, setQuickOpen] = useState(false);
   const [knownTags, setKnownTags] = useState<Tag[]>([]);
+  const [aliases, setAliases] = useState<Alias[]>([]);
   const [sidebar, setSidebar] = useState<"folders" | "tags">("folders");
   /** Colores de las etiquetas en el mapa. */
   const [colors, setColors] = useState<TagColor[]>([]);
@@ -127,7 +134,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
   const nodes = contents?.nodes;
   const tree = useMemo(() => contents && buildTree(contents.nodes, contents.folders), [contents]);
   const rows = useMemo(() => (tree && expanded ? visibleRows(tree, expanded) : []), [tree, expanded]);
-  const suggestions = useMemo(() => suggest(nodes ?? []), [nodes]);
+  const suggestions = useMemo(() => suggest(nodes ?? [], aliases), [nodes, aliases]);
   const nodesById = useMemo(() => new Map(nodes?.map((node) => [node.id, node])), [nodes]);
   const revision = useMemo(() => ({}), [changes, contents]);
   const current = tabs.focusedTab(panes);
@@ -263,11 +270,17 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     });
   }
 
-  async function open(nodeId: number, newTab = false, path = nodesById.get(nodeId)?.path, fragment?: Fragment) {
+  /** `place`: un fragmento, o el nombre de un apartado. */
+  async function open(nodeId: number, newTab = false, path = nodesById.get(nodeId)?.path, place?: Fragment | string) {
     const request = ++opening.current;
     setMessage(null);
     try {
-      await documents.load(nodeId);
+      const doc = await documents.load(nodeId);
+      let fragment = typeof place === "string" ? undefined : place;
+      if (typeof place === "string") {
+        const found = await findSection(vault.id, doc.getText(), place);
+        if (found) fragment = headingPlace(found[1].line, found[0]);
+      }
       // Solo cuenta el último nodo en el que se hizo clic.
       if (request !== opening.current) return;
       const { panes } = latest.current;
@@ -361,6 +374,24 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     if (view.kind === "map") return { title: "Mapa" };
     const node = view.kind === "node" ? nodesById.get(view.nodeId) : undefined;
     return node ? { title: node.title, hint: node.path } : { title: "Nueva pestaña" };
+  }
+
+  /** Convierte en enlace a `targetId` una mención que hay en otra nota, esté abierta o no. */
+  async function link(nodeId: number, targetId: number, mention: Fragment) {
+    setMessage(null);
+    try {
+      const doc = await documents.load(nodeId);
+      const text = doc.getText();
+      const linked = await linkMention(vault.id, nodeId, targetId, text, mention);
+      if (linked === null || doc.getText() !== text) {
+        setMessage("Esa nota acaba de cambiar. Vuelve a intentarlo.");
+        return;
+      }
+      doc.change(linked);
+      if (!(await doc.flush())) reveal(nodeId);
+    } catch (e) {
+      fail(e);
+    }
   }
 
   function searchTag(tag: string) {
@@ -670,7 +701,8 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
     let current = true;
     const timer = setTimeout(() => {
       vaultTags(vault.id).then((tags) => current && setKnownTags(tags), fail);
-    }, UPDATE_TAGS_MS);
+      vaultAliases(vault.id).then((aliases) => current && setAliases(aliases), fail);
+    }, UPDATE_NAMES_MS);
     return () => {
       current = false;
       clearTimeout(timer);
@@ -744,7 +776,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
             target={focused && target?.nodeId === node.id ? target.fragment : null}
             onRevealed={() => setTarget(null)}
             onModeChange={(mode) => update((layout) => tabs.setMode(layout, tab.id, mode))}
-            onOpen={(id, newTab) => void open(id, newTab)}
+            onOpen={(id, newTab, section) => void open(id, newTab, undefined, section)}
             onCreate={(path) => createFromLink(path, node)}
             onTag={searchTag}
             onRename={(title) => renameOpenNode(node.id, title)}
@@ -907,6 +939,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
               closed={closedSections}
               onClosed={setClosedSections}
               onOpen={(id, newTab, path, fragment) => void open(id, newTab, path, fragment)}
+              onLink={(id, mention) => link(id, currentNode.id, mention)}
               onError={fail}
             />
           )}
@@ -917,6 +950,7 @@ export default function Workspace({ vault, toolbar, leaveRef }: Props) {
       {quickOpen && (
         <QuickOpen
           nodes={nodes ?? []}
+          aliases={aliases}
           // Sin la que ya se está viendo: lo normal es querer volver a otra.
           recent={recent.filter((id) => id !== currentId)}
           onOpen={(id, newTab) => void open(id, newTab)}
@@ -956,14 +990,21 @@ function Loaded({ documents, nodeId, onError, children }: LoadedProps) {
 }
 
 /** Lo que se ofrece al escribir `[[`. Si el nombre se repite, el enlace lleva también la ruta. */
-function suggest(nodes: VaultNode[]): Suggestion[] {
+function suggest(nodes: VaultNode[], aliases: Alias[]): Suggestion[] {
   const count = new Map<string, number>();
   for (const { title } of nodes) count.set(title.toLowerCase(), (count.get(title.toLowerCase()) ?? 0) + 1);
-  return nodes
-    .map(({ title, path }) => {
+  const byId = new Map(
+    nodes.map(({ id, title, path }) => {
       const folder = parentOf(path);
       const repeated = count.get(title.toLowerCase())! > 1;
-      return { title, folder, insert: repeated ? `${folder}/${title}` : title };
-    })
-    .sort((a, b) => compare(a.title, b.title) || compare(a.folder, b.folder));
+      return [id, { title, detail: folder, insert: repeated ? `${folder}/${title}` : title }];
+    }),
+  );
+  const named = aliases.flatMap(([id, alias]) => {
+    const node = byId.get(id);
+    // Con estos signos el enlace no se entendería.
+    if (!node || /[[\]|]/.test(alias) || alias.toLowerCase() === node.title.toLowerCase()) return [];
+    return [{ title: alias, detail: `→ ${node.title}`, insert: `${node.insert}|${alias}` }];
+  });
+  return [...byId.values(), ...named].sort((a, b) => compare(a.title, b.title) || compare(a.detail, b.detail));
 }

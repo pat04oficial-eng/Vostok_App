@@ -10,7 +10,7 @@ use crate::{
     db::Db,
     error::AppError,
     files,
-    links::key,
+    links::{Link, key},
     markdown::{self, Heading},
     nodes::{Graph, Node, Workspace, in_parallel, in_vault},
     search::{Hit, fragments},
@@ -51,6 +51,45 @@ pub async fn outline(
 ) -> Result<Vec<Heading>, AppError> {
     in_vault(db, session, vault_id, move |_| {
         Ok(markdown::outline(&content))
+    })
+    .await
+}
+
+/// Títulos de la nota a la que lleva `[[written]]` desde `node_id`. Vacío si no existe.
+#[tauri::command]
+pub async fn linked_outline(
+    vault_id: i64,
+    node_id: i64,
+    written: String,
+    db: State<'_, Db>,
+    session: State<'_, Session>,
+) -> Result<Vec<Heading>, AppError> {
+    in_vault(db, session, vault_id, move |vault| {
+        let folder = files::parent(&vault.node(node_id)?.path).to_owned();
+        let Some(id) = Link::wiki(&written)
+            .map(|link| vault.find(&link, &folder))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let text = vault.text_to_index(&vault.node(id)?.path);
+        Ok(markdown::outline(&text))
+    })
+    .await
+}
+
+/// El título al que lleva `#section` en un texto, y su posición entre todos.
+#[tauri::command]
+pub async fn find_section(
+    vault_id: i64,
+    content: String,
+    section: String,
+    db: State<'_, Db>,
+    session: State<'_, Session>,
+) -> Result<Option<(usize, Heading)>, AppError> {
+    in_vault(db, session, vault_id, move |_| {
+        Ok(markdown::find_section(&content, &section))
     })
     .await
 }

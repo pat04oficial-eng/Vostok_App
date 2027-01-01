@@ -7,6 +7,7 @@ import { MarkdownEditor, type EditorHandle, type EditorMemory, type Suggestion }
 import { MarkdownView } from "./MarkdownView";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { parentOf } from "./tree";
+import { VersionsDialog } from "./VersionsDialog";
 
 /** Lo que recuerda una pestaña de un nodo mientras no se ve. */
 export type NodeMemory = { editor?: EditorMemory; readerTop?: number };
@@ -35,7 +36,7 @@ type Props = {
   target: Fragment | null;
   onRevealed: () => void;
   onModeChange: (mode: Mode) => void;
-  onOpen: (nodeId: number, newTab: boolean) => void;
+  onOpen: (nodeId: number, newTab: boolean, section?: string) => void;
   onCreate: (path: string) => void;
   onTag: (tag: string) => void;
   onRename: (title: string) => Promise<boolean>;
@@ -68,6 +69,7 @@ export function NodeView({
   const editor = useRef<EditorHandle>(null);
   const [inserting, setInserting] = useState(false);
   const [addingProperty, setAddingProperty] = useState(false);
+  const [versions, setVersions] = useState(false);
 
   useEffect(() => {
     if (!target || mode === "read") return;
@@ -129,6 +131,17 @@ export function NodeView({
         <button
           type="button"
           className="icon-button"
+          title="Versiones anteriores"
+          aria-label="Versiones anteriores"
+          onClick={() => setVersions(true)}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4.5 9a8 8 0 1 1-.5 3M4 4.5V9h4.5M12 8v4.5l3 2" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="icon-button"
           title="Eliminar nodo"
           aria-label="Eliminar nodo"
           onClick={onDelete}
@@ -139,6 +152,15 @@ export function NodeView({
         </button>
       </header>
 
+      {versions && (
+        <VersionsDialog
+          vaultId={vault.id}
+          node={node}
+          document={doc}
+          onClose={() => setVersions(false)}
+          onError={onError}
+        />
+      )}
       {state === "conflict" && (
         <div className="notice" role="alert">
           <p>Este archivo cambió fuera de Vostok mientras lo editabas. ¿Qué versión quieres conservar?</p>

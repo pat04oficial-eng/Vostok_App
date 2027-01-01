@@ -30,6 +30,8 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 trash = "5.4.2"
 percent-encoding = "2.3.2"
 unicode-normalization = "0.1"
+flate2 = "1"
+similar = { version = "3", features = ["inline"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

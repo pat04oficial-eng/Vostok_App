@@ -2,6 +2,7 @@
 //! guarda su ruta y sus enlaces para listar, buscar y dibujar el mapa sin releer el disco.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     path::PathBuf,
@@ -28,7 +29,7 @@ use crate::{
 };
 
 /// Por encima de este tamaño un `.md` se puede abrir, pero no se busca nada en él.
-const MAX_INDEXED_BYTES: u64 = 5 * 1024 * 1024;
+pub const MAX_INDEXED_BYTES: u64 = 5 * 1024 * 1024;
 /// Archivos que se leen de una vez: así una bóveda enorme no tiene que caber en memoria.
 const INDEX_BATCH: usize = 500;
 
@@ -442,14 +443,24 @@ impl Workspace {
         if expected.is_some() && expected != current.as_deref() {
             return Ok(SaveResult::Conflict);
         }
-        // El editor usa saltos de línea de Unix: se respetan los que ya tenía el archivo.
-        let keeps_crlf = current.is_some() && fs::read(&path)?.windows(2).any(|w| w == b"\r\n");
-        let version = if keeps_crlf {
-            let content = content.replace("\r\n", "\n").replace('\n', "\r\n");
-            self.write(&node.path, &content)?
-        } else {
-            self.write(&node.path, content)?
+        let before = match current {
+            Some(_) => fs::read(&path)?,
+            None => Vec::new(),
         };
+        // El editor usa saltos de línea de Unix: se respetan los que ya tenía el archivo.
+        let content = if before.windows(2).any(|w| w == b"\r\n") {
+            Cow::Owned(content.replace("\r\n", "\n").replace('\n', "\r\n"))
+        } else {
+            Cow::Borrowed(content)
+        };
+        if current.is_some() && before != content.as_bytes() {
+            let modified = fs::metadata(&path)?.modified()?;
+            // Al sobrescribir lo que cambió otro programa se guarda siempre.
+            let next = expected.map(|_| &*content);
+            // Que falle el historial no puede impedir guardar lo escrito.
+            let _ = self.remember(&node.path, &before, modified, next);
+        }
+        let version = self.write(&node.path, &content)?;
         Ok(SaveResult::Saved { version })
     }
 
@@ -542,7 +553,7 @@ impl Workspace {
     }
 
     /// Nodo al que lleva `link` desde una nota situada en `folder`.
-    fn find(&self, link: &Link, folder: &str) -> Result<Option<i64>, AppError> {
+    pub fn find(&self, link: &Link, folder: &str) -> Result<Option<i64>, AppError> {
         let places = self.places([link.name.as_str()])?;
         Ok(link.pick(&places[&link.name], &key(folder)).map(|p| p.id))
     }
@@ -665,6 +676,8 @@ impl Workspace {
                 .map(Target::Node)
         };
         Ok(markdown::render(content, |link| match link {
+            // `[[#Apartado]]`
+            Written::Wiki("") => Target::Node(id),
             Written::Wiki(path) => find(Link::wiki(path)).unwrap_or_else(|| {
                 // Obsidian enlaza los adjuntos solo por su nombre: `![[foto.png]]`.
                 [path.to_owned(), files::join(files::ATTACHMENTS, path)]
@@ -782,6 +795,13 @@ fn index(conn: &Connection, vault_id: i64, file: &Indexed) -> rusqlite::Result<i
         conn.prepare_cached("INSERT INTO tags (node_id, tag_key, tag) VALUES (?1, ?2, ?3)")?;
     for (key, tag) in &file.mentions.tags {
         insert.execute(params![id, key, tag])?;
+    }
+    conn.prepare_cached("DELETE FROM aliases WHERE node_id = ?1")?
+        .execute([id])?;
+    let mut insert =
+        conn.prepare_cached("INSERT INTO aliases (node_id, alias_key, alias) VALUES (?1, ?2, ?3)")?;
+    for (key, alias) in &file.mentions.aliases {
+        insert.execute(params![id, key, alias])?;
     }
     conn.prepare_cached(
         "INSERT OR REPLACE INTO node_text (rowid, title, body) VALUES (?1, ?2, ?3)",

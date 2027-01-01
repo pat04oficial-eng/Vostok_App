@@ -16,6 +16,7 @@ use crate::{
     error::AppError,
     links::key,
     nodes::{Workspace, in_vault},
+    properties,
 };
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -133,28 +134,11 @@ pub fn find(text: &str) -> Vec<(Range<usize>, &str)> {
 
 /// Etiquetas de la propiedad `tags`: `[a, b]`, `a, b` o una por línea con guion.
 pub fn in_properties(properties: &str) -> Vec<&str> {
-    let mut tags = Vec::new();
-    let mut inside = false;
-    for line in properties.lines() {
-        let value = if let Some(item) = line.trim_start().strip_prefix("- ") {
-            item
-        } else if line.starts_with([' ', '\t', '#']) || line.trim().is_empty() {
-            continue;
-        } else {
-            let (name, value) = line.split_once(':').unwrap_or((line, ""));
-            inside = matches!(key(name.trim()).as_str(), "tags" | "tag" | "etiquetas");
-            value
-        };
-        if inside {
-            let value = value.trim().trim_start_matches('[').trim_end_matches(']');
-            tags.extend(
-                value
-                    .split([',', ' '])
-                    .filter_map(|tag| clean(tag.trim().trim_matches(['"', '\'']))),
-            );
-        }
-    }
-    tags
+    properties::values(properties, &["tags", "tag", "etiquetas"])
+        .into_iter()
+        .flat_map(|value| value.split([',', ' ']))
+        .filter_map(clean)
+        .collect()
 }
 
 /// Sin repetir, aunque cambien las mayúsculas: clave y forma en que se escribió.

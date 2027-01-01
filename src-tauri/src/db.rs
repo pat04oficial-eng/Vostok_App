@@ -105,6 +105,29 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX tags_by_key ON tags (tag_key);
     UPDATE nodes SET version = '';
     ",
+    // `versions` guarda textos anteriores comprimidos. Van por ruta y no por nodo: así siguen ahí
+    // si la nota se elimina y luego se recupera. Las fechas son milisegundos: `modified_at`,
+    // cuándo se escribió el texto; `taken_at`, cuándo se guardó la versión.
+    "
+    CREATE TABLE versions (
+        id          INTEGER PRIMARY KEY,
+        vault_id    INTEGER NOT NULL REFERENCES vaults (id) ON DELETE CASCADE,
+        path_key    TEXT NOT NULL,
+        modified_at INTEGER NOT NULL,
+        taken_at    INTEGER NOT NULL,
+        text        BLOB NOT NULL
+    ) STRICT;
+    CREATE INDEX versions_by_note ON versions (vault_id, path_key, taken_at);
+    CREATE INDEX versions_by_date ON versions (taken_at);
+
+    CREATE TABLE aliases (
+        node_id   INTEGER NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+        alias_key TEXT NOT NULL,
+        alias     TEXT NOT NULL,
+        PRIMARY KEY (node_id, alias_key)
+    ) STRICT, WITHOUT ROWID;
+    UPDATE nodes SET version = '';
+    ",
 ];
 
 /// Conexión compartida a SQLite. Clonarla es barato: todas las copias usan la misma.

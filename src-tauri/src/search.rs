@@ -197,10 +197,9 @@ impl Query {
 
     /// La búsqueda en el idioma de FTS5. `None` si no se buscan palabras.
     fn expression(&self) -> Option<String> {
-        // Las palabras solo llevan letras y números, así que no hay comillas que escapar.
         let write = |term: &Term| {
             let star = if term.prefix { " *" } else { "" };
-            format!("\"{}\"{star}", term.words.join(" "))
+            format!("{}{star}", phrase(&term.words))
         };
         if self.wanted.is_empty() {
             return None;
@@ -297,6 +296,22 @@ fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
 
+/// Posición de una línea, desde 1, y una columna contada como en JavaScript.
+pub fn byte_at(text: &str, line: usize, column: usize) -> Option<usize> {
+    let start = match line.checked_sub(2) {
+        Some(before) => text.match_indices('\n').nth(before)?.0 + 1,
+        None => 0,
+    };
+    let mut left = column;
+    for (i, c) in text[start..].char_indices() {
+        if left == 0 {
+            return Some(start + i);
+        }
+        left = left.checked_sub(c.len_utf16())?;
+    }
+    (left == 0).then_some(text.len())
+}
+
 /// Parte de una línea que se enseña para que se vea lo que hay en `at`.
 fn around(text: &str, line: Range<usize>, at: usize) -> Range<usize> {
     let before = text[line.start..at]
@@ -343,8 +358,14 @@ fn highlight(text: &str, range: Range<usize>, found: &[Match]) -> Vec<Part> {
     parts
 }
 
+/// Palabras seguidas en el idioma de FTS5. Solo llevan letras y números: no hay comillas que
+/// escapar.
+pub fn phrase(words: &[String]) -> String {
+    format!("\"{}\"", words.join(" "))
+}
+
 /// Palabras de un texto con su posición: letras y números seguidos, como las separa SQLite.
-fn words(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+pub fn words(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
     let is_word = |c: char| c.is_alphanumeric() || is_combining_mark(c);
     let mut at = 0;
     std::iter::from_fn(move || {
@@ -358,7 +379,7 @@ fn words(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
 }
 
 /// Sin mayúsculas ni tildes, igual que el índice (`remove_diacritics 2`).
-fn fold(word: &str) -> Cow<'_, str> {
+pub fn fold(word: &str) -> Cow<'_, str> {
     if word
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())

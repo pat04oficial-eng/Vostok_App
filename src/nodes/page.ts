@@ -2,22 +2,28 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import katex from "katex";
 import "katex/dist/katex.min.css";
-import { openAttachment } from "./api";
+import { openAttachment, type Fragment } from "./api";
 
 /** Qué hacer con los enlaces de una nota. */
 export type LinkActions = {
-  onOpen: (nodeId: number, newTab: boolean) => void;
+  onOpen: (nodeId: number, newTab: boolean, section?: string) => void;
   /** Crea el nodo al que lleva un enlace pendiente: `carpeta/Nombre`. */
   onCreate: (path: string) => void;
   onTag: (tag: string) => void;
   onError: (message: string) => void;
 };
 
+/** Un título como lugar de la nota. El cursor queda al final. */
+export function headingPlace(line: number, index: number): Fragment {
+  const end = Number.MAX_SAFE_INTEGER;
+  return { line, from: end, to: end, parts: [], heading: index };
+}
+
 /** Sigue un enlace de los que genera Rust (markdown.rs). Devuelve `false` si no lleva a nada. */
 export function follow(link: HTMLElement, newTab: boolean, vaultId: number, actions: LinkActions) {
-  const { node, new: pending, tag, url, file } = link.dataset;
+  const { node, section, new: pending, tag, url, file } = link.dataset;
   const fail = (e: unknown) => actions.onError(String(e));
-  if (node) actions.onOpen(Number(node), newTab);
+  if (node) actions.onOpen(Number(node), newTab, section);
   else if (pending) actions.onCreate(pending);
   else if (tag) actions.onTag(tag);
   else if (url) openUrl(url).catch(fail);

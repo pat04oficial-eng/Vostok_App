@@ -409,7 +409,7 @@ impl Workspace {
         rename()?;
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
-            for Move { id, to, .. } in moves {
+            for Move { id, from, to } in moves {
                 // Quita el rastro de un archivo que ya no existe en la ruta de destino.
                 tx.prepare_cached(
                     "DELETE FROM nodes WHERE vault_id = ?1 AND path = ?2 AND id <> ?3",
@@ -429,6 +429,10 @@ impl Workspace {
                     key(files::parent(to)),
                     id
                 ])?;
+                tx.prepare_cached(
+                    "UPDATE versions SET path_key = ?1 WHERE vault_id = ?2 AND path_key = ?3",
+                )?
+                .execute(params![key(to), self.vault_id, key(from)])?;
             }
             tx.commit()
         })?;
