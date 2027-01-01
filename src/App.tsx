@@ -1,49 +1,53 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
+import { getAuthStatus, logout, type AuthStatus } from "./auth/api";
+import { AuthScreen } from "./auth/AuthScreen";
 import "./App.css";
 
 function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+  const [status, setStatus] = useState<AuthStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
+  useEffect(() => {
+    getAuthStatus().then(setStatus, (e) => setError(String(e)));
+  }, []);
+
+  if (error) {
+    return (
+      <main className="screen">
+        <p className="error" role="alert">
+          {error}
+        </p>
+      </main>
+    );
+  }
+
+  if (!status) return null;
+
+  if (!status.user) {
+    return (
+      <AuthScreen
+        initialMode={status.hasUsers ? "login" : "register"}
+        onAuthenticated={(user) => setStatus({ hasUsers: true, user })}
+      />
+    );
   }
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
+    <main className="screen">
+      <section className="card">
+        <h1>Hola, {status.user.username}</h1>
+        <button
+          type="button"
+          onClick={() =>
+            logout().then(
+              () => setStatus({ hasUsers: true, user: null }),
+              (e) => setError(String(e)),
+            )
+          }
+        >
+          Cerrar sesión
+        </button>
+      </section>
     </main>
   );
 }
