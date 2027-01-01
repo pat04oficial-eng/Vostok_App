@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from "react";
 import {
   autocompletion,
   closeBrackets,
@@ -8,101 +8,209 @@ import {
   type Completion,
   type CompletionContext,
 } from "@codemirror/autocomplete";
-import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { historyField } from "@codemirror/commands";
+import { Annotation, Compartment, EditorState, Transaction, type StateEffect } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
-import { tags } from "@lezer/highlight";
 import { minimalSetup } from "codemirror";
+import type { Vault } from "../vaults/api";
+import { renderParts, type Tag } from "./api";
+import type { NodeDocument } from "./document";
+import { live } from "./editor/live";
+import { Parts } from "./editor/parts";
+import { plainProperties } from "./editor/properties";
+import { redraw, updateFocus } from "./editor/reveal";
+import { syntax } from "./editor/syntax";
+import { follow, type LinkActions } from "./page";
 
 export type EditorHandle = {
   insert: (text: string) => void;
   /** Escribe `[[]]` y abre la lista de nodos. */
   startLink: () => void;
   focus: () => void;
+  /** Selecciona un tramo de una línea y lo deja a la vista. */
+  reveal: (line: number, from: number, to: number) => void;
 };
+
+/** Nodo que se ofrece al escribir `[[`. */
+export type Suggestion = { title: string; folder: string; insert: string };
+
+/** Cómo quedó un editor al cerrarse: texto, cursor, deshacer y desplazamiento. */
+export type EditorMemory = { state: unknown; scroll: StateEffect<unknown> };
 
 type Props = {
   ref: Ref<EditorHandle>;
-  initialText: string;
+  vault: Vault;
+  document: NodeDocument;
+  /** Con formato mientras se escribe, o el Markdown tal cual. */
+  formatted: boolean;
+  /** Cambia cuando cambian otros nodos: los enlaces pueden llevar a otro sitio. */
+  revision: unknown;
+  linkActions: LinkActions;
+  /** Aquí se guarda el estado al cerrar el editor, para seguir donde se dejó. */
+  memory: { editor?: EditorMemory };
   autoFocus: boolean;
-  /** Nombres que se sugieren al escribir `[[`. */
-  titles: string[];
-  onChange: (text: string) => void;
+  suggestions: Suggestion[];
+  tags: Tag[];
   onPasteImage: (image: File) => void;
 };
 
-const highlight = HighlightStyle.define([
-  { tag: tags.heading1, fontSize: "1.5em", fontWeight: "700" },
-  { tag: tags.heading2, fontSize: "1.3em", fontWeight: "700" },
-  { tag: tags.heading3, fontSize: "1.15em", fontWeight: "700" },
-  { tag: tags.heading, fontWeight: "700" },
-  { tag: tags.strong, fontWeight: "700" },
-  { tag: tags.emphasis, fontStyle: "italic" },
-  { tag: tags.strikethrough, textDecoration: "line-through" },
-  { tag: [tags.link, tags.url], color: "var(--accent)" },
-  { tag: tags.monospace, fontFamily: "var(--mono)" },
-  { tag: [tags.processingInstruction, tags.contentSeparator, tags.quote], color: "var(--muted)" },
-]);
+const toCompletion = ({ title, folder, insert }: Suggestion): Completion => ({
+  label: title,
+  detail: folder,
+  apply(view, _, from, to) {
+    const closed = view.state.sliceDoc(to, to + 2) === "]]";
+    view.dispatch({
+      changes: { from, to, insert: closed ? insert : `${insert}]]` },
+      selection: { anchor: from + insert.length + 2 },
+      userEvent: "input.complete",
+    });
+  },
+});
 
-function insertLink(view: EditorView, { label }: Completion, from: number, to: number) {
-  const closed = view.state.sliceDoc(to, to + 2) === "]]";
-  view.dispatch({
-    changes: { from, to, insert: closed ? label : `${label}]]` },
-    selection: { anchor: from + label.length + 2 },
-    userEvent: "input.complete",
-  });
+const savedFields = { history: historyField };
+/** Marca los cambios que llegan de otro editor o del disco. */
+const external = Annotation.define<boolean>();
+
+/** El único tramo que cambia entre dos textos. Así el cursor no se mueve de su sitio. */
+function difference(before: string, after: string) {
+  const shortest = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < shortest && before[start] === after[start]) start++;
+  let end = 0;
+  while (end < shortest - start && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+  return { from: start, to: before.length - end, insert: after.slice(start, after.length - end) };
 }
 
-export function MarkdownEditor({ ref, initialText, autoFocus, titles, onChange, onPasteImage }: Props) {
+export function MarkdownEditor(props: Props) {
+  const { ref, vault, document: doc, formatted, revision, memory, autoFocus } = props;
   const box = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView>(null);
   // El editor se crea una sola vez: lee siempre los últimos valores desde aquí.
-  const latest = useRef({ titles, onChange, onPasteImage });
-  latest.current = { titles, onChange, onPasteImage };
+  const latest = useRef(props);
+  latest.current = props;
+  const parts = useRef<Parts>(null);
+  const setFormatted = useRef<(formatted: boolean) => void>(null);
 
-  useEffect(() => {
+  // Al desmontar hay que medir el desplazamiento antes de que el editor salga de la página.
+  useLayoutEffect(() => {
     const suggestNodes = (context: CompletionContext) => {
       const typed = context.matchBefore(/\[\[[^[\]|#\n]*/);
       return (
         typed && {
           from: typed.from + 2,
-          options: latest.current.titles.map((label) => ({ label, apply: insertLink })),
+          options: latest.current.suggestions.map(toCompletion),
           validFor: /^[^[\]|#\n]*$/,
         }
       );
     };
+    const suggestTags = (context: CompletionContext) => {
+      const typed = context.matchBefore(/(?<![\p{L}\p{N}_/#&-])#[\p{L}\p{N}_/-]+/u);
+      return (
+        typed && {
+          from: typed.from + 1,
+          options: latest.current.tags.map(({ name, count }) => ({ label: name, detail: String(count) })),
+          validFor: /^[\p{L}\p{N}_/-]*$/u,
+        }
+      );
+    };
+    let text = doc.getText();
+    const appearance = new Compartment();
+    const rendered = new Parts(
+      async (sources) => {
+        try {
+          return await renderParts(vault.id, doc.nodeId, sources);
+        } catch (e) {
+          latest.current.linkActions.onError(String(e));
+          return sources.map(() => "");
+        }
+      },
+      () => view.current?.dispatch({ effects: redraw.of(null) }),
+    );
+    const withFormat = live({
+      parts: rendered,
+      vaultPath: vault.path,
+      onFollow: (link, newTab) => follow(link, newTab, vault.id, latest.current.linkActions),
+    });
+    const extensions = [
+      minimalSetup,
+      EditorView.lineWrapping,
+      syntax,
+      closeBrackets(),
+      autocompletion({ override: [suggestNodes, suggestTags], icons: false }),
+      appearance.of(formatted ? withFormat : plainProperties),
+      keymap.of([...closeBracketsKeymap, ...completionKeymap]),
+      placeholder("Escribe en Markdown. Usa [[ para enlazar otro nodo y $…$ para fórmulas."),
+      EditorView.contentAttributes.of({ "aria-label": "Contenido del nodo", spellcheck: "true" }),
+      EditorView.updateListener.of((update) => {
+        if (!update.docChanged || update.transactions.some((change) => change.annotation(external))) return;
+        text = update.state.doc.toString();
+        doc.change(text);
+      }),
+      EditorView.domEventHandlers({
+        compositionstart(_, editor) {
+          // Al componer un acento sobre texto con formato, redibujarlo cortaría la composición:
+          // lo seleccionado se borra antes de que empiece.
+          if (!editor.state.selection.main.empty) editor.dispatch(editor.state.replaceSelection(""));
+        },
+        paste(event) {
+          const data = event.clipboardData;
+          const image = [...(data?.files ?? [])].find((file) => file.type.startsWith("image/"));
+          // Word y Excel copian texto e imagen a la vez: en ese caso se pega el texto.
+          if (!image || data?.getData("text/plain")) return false;
+          latest.current.onPasteImage(image);
+          return true;
+        },
+      }),
+    ];
+    const saved = memory.editor;
     const editor = new EditorView({
       parent: box.current!,
-      doc: initialText,
-      extensions: [
-        minimalSetup,
-        EditorView.lineWrapping,
-        markdown({ base: markdownLanguage }),
-        syntaxHighlighting(highlight),
-        closeBrackets(),
-        autocompletion({ override: [suggestNodes], icons: false }),
-        keymap.of([...closeBracketsKeymap, ...completionKeymap]),
-        placeholder("Escribe en Markdown. Usa [[ para enlazar otro nodo y $…$ para fórmulas."),
-        EditorView.contentAttributes.of({ "aria-label": "Contenido del nodo", spellcheck: "true" }),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) latest.current.onChange(update.state.doc.toString());
-        }),
-        EditorView.domEventHandlers({
-          paste(event) {
-            const data = event.clipboardData;
-            const image = [...(data?.files ?? [])].find((file) => file.type.startsWith("image/"));
-            // Word y Excel copian texto e imagen a la vez: en ese caso se pega el texto.
-            if (!image || data?.getData("text/plain")) return false;
-            latest.current.onPasteImage(image);
-            return true;
-          },
-        }),
-      ],
+      state: saved
+        ? EditorState.fromJSON(saved.state, { extensions }, savedFields)
+        : EditorState.create({ doc: text, extensions }),
+      scrollTo: saved?.scroll,
+    });
+    const update = () => {
+      text = doc.getText();
+      const changes = difference(editor.state.doc.toString(), text);
+      if (changes.from === changes.to && !changes.insert) return;
+      editor.dispatch({
+        changes,
+        annotations: [external.of(true), Transaction.addToHistory.of(false)],
+        filter: false,
+      });
+    };
+    if (saved) update();
+    const stop = doc.subscribe(() => {
+      if (doc.getText() !== text) update();
     });
     view.current = editor;
+    parts.current = rendered;
+    /** Ajusta el cursor a lo que ahora se ve. */
+    const settle = () => {
+      editor.dispatch({ selection: editor.state.selection });
+      updateFocus(editor);
+    };
+    if (formatted) settle();
+    setFormatted.current = (formatted) => {
+      editor.dispatch({ effects: appearance.reconfigure(formatted ? withFormat : plainProperties) });
+      if (formatted) settle();
+    };
     if (autoFocus) editor.focus();
-    return () => editor.destroy();
+    return () => {
+      stop();
+      memory.editor = { state: editor.state.toJSON(savedFields), scroll: editor.scrollSnapshot() };
+      editor.destroy();
+      view.current = null;
+    };
   }, []);
+
+  const shown = useRef({ formatted, revision });
+  useEffect(() => {
+    if (shown.current.formatted !== formatted) setFormatted.current!(formatted);
+    if (shown.current.revision !== revision) parts.current!.refresh();
+    shown.current = { formatted, revision };
+  }, [formatted, revision]);
 
   useImperativeHandle(ref, () => ({
     insert(text) {
@@ -122,6 +230,17 @@ export function MarkdownEditor({ ref, initialText, autoFocus, titles, onChange, 
       startCompletion(editor);
     },
     focus: () => view.current?.focus(),
+    reveal(line, from, to) {
+      const editor = view.current!;
+      const { doc } = editor.state;
+      const at = doc.line(Math.min(line, doc.lines));
+      const anchor = Math.min(at.from + from, at.to);
+      editor.dispatch({
+        selection: { anchor, head: Math.min(at.from + to, at.to) },
+        effects: EditorView.scrollIntoView(anchor, { y: "center" }),
+      });
+      editor.focus();
+    },
   }));
 
   return <div ref={box} className="editor" />;

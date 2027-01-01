@@ -1,0 +1,80 @@
+import { useEffect, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { searchNodes, type Found, type Fragment, type Hit, type Part } from "./api";
+import { parentOf } from "./tree";
+
+type Props = {
+  vaultId: number;
+  query: string;
+  /** Cambia cuando cambian las notas: la búsqueda se repite. */
+  revision: unknown;
+  currentId?: number;
+  onOpen: (hit: Hit, newTab: boolean, fragment?: Fragment) => void;
+  onError: (e: unknown) => void;
+};
+
+const SEARCH_AFTER_MS = 80;
+
+/** Notas que contienen lo buscado, en el nombre o en el texto. */
+export function SearchResults({ vaultId, query, revision, currentId, onOpen, onError }: Props) {
+  const [found, setFound] = useState<Found | null>(null);
+
+  useEffect(() => {
+    let current = true;
+    const timer = setTimeout(() => {
+      searchNodes(vaultId, query).then((found) => current && setFound(found), onError);
+    }, SEARCH_AFTER_MS);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [vaultId, query, revision]);
+
+  if (!found) return <div className="results" />;
+  if (found.hits.length === 0) return <p className="hint results">No hay notas con «{query.trim()}».</p>;
+
+  return (
+    <div className="results" role="group" aria-label="Resultados" onKeyDown={moveFocus}>
+      <HitList hits={found.hits} currentId={currentId} onOpen={onOpen} />
+      {found.more && <p className="hint">Hay más resultados. Añade otra palabra para afinar.</p>}
+    </div>
+  );
+}
+
+type HitListProps = Pick<Props, "currentId" | "onOpen"> & { hits: Hit[] };
+
+/** Notas con los fragmentos que interesan de cada una. */
+export function HitList({ hits, currentId, onOpen }: HitListProps) {
+  const open = (hit: Hit, fragment?: Fragment) => ({
+    onClick: (e: MouseEvent) => onOpen(hit, e.ctrlKey || e.metaKey, fragment),
+    onAuxClick: (e: MouseEvent) => e.button === 1 && onOpen(hit, true, fragment),
+  });
+  return hits.map((hit) => (
+    <article key={hit.id} className={hit.id === currentId ? "hit current" : "hit"}>
+      <button type="button" className="hit-title" title={hit.path} {...open(hit, hit.fragments[0])}>
+        <span>
+          <Marked parts={hit.title} />
+        </span>
+        <small>{parentOf(hit.path)}</small>
+      </button>
+      {hit.fragments.map((fragment) => (
+        <button type="button" key={fragment.line} className="fragment" {...open(hit, fragment)}>
+          <Marked parts={fragment.parts} />
+        </button>
+      ))}
+    </article>
+  ));
+}
+
+const Marked = ({ parts }: { parts: Part[] }) =>
+  parts.map(([text, hit], i) => (hit ? <mark key={i}>{text}</mark> : text));
+
+/** Las flechas recorren los resultados. */
+function moveFocus(e: KeyboardEvent<HTMLElement>) {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!step) return;
+  const buttons = [...e.currentTarget.querySelectorAll("button")];
+  const next = buttons[buttons.indexOf(document.activeElement as HTMLButtonElement) + step];
+  e.preventDefault();
+  if (next) next.focus();
+  else if (step < 0) document.querySelector<HTMLElement>(".sidebar input[type=search]")?.focus();
+}

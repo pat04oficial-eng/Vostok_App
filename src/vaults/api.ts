@@ -7,3 +7,20 @@ export const listVaults = () => invoke<Vault[]>("list_vaults");
 export const createVault = (name: string, path: string) =>
   invoke<Vault>("create_vault", { name, path });
 export const openVault = (id: number) => invoke<Vault>("open_vault", { id });
+
+/** Cómo dejó el usuario una bóveda. Puede faltar cualquier dato. */
+export type VaultState = {
+  expanded?: string[];
+  layout?: unknown;
+  focused?: number;
+  recent?: string[];
+  sidebar?: "folders" | "tags";
+  colors?: { tag: string; slot: number }[];
+  sidebarHidden?: boolean;
+  details?: boolean;
+  /** Apartados plegados del panel de detalles. */
+  closed?: string[];
+};
+export const vaultState = (vaultId: number) => invoke<VaultState>("vault_state", { vaultId });
+export const saveVaultState = (vaultId: number, state: VaultState) =>
+  invoke<void>("save_vault_state", { vaultId, state });

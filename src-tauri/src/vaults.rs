@@ -5,6 +5,7 @@ use std::{
 
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Manager, State, WebviewWindow, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 
@@ -106,6 +107,55 @@ pub async fn open_vault(
     let vault = spawn_blocking(move || open(&db, user.id, id)).await??;
     allow_images(&app, &vault)?;
     Ok(vault)
+}
+
+/// Cómo dejó el usuario la bóveda. Solo la interfaz entiende su contenido.
+#[tauri::command]
+pub async fn vault_state(
+    vault_id: i64,
+    db: State<'_, Db>,
+    session: State<'_, Session>,
+) -> Result<Value, AppError> {
+    let user = session.require()?;
+    let db = db.inner().clone();
+    spawn_blocking(move || load_state(&db, user.id, vault_id)).await?
+}
+
+#[tauri::command]
+pub async fn save_vault_state(
+    vault_id: i64,
+    state: Value,
+    db: State<'_, Db>,
+    session: State<'_, Session>,
+) -> Result<(), AppError> {
+    let user = session.require()?;
+    let db = db.inner().clone();
+    spawn_blocking(move || store_state(&db, user.id, vault_id, &state)).await?
+}
+
+fn load_state(db: &Db, user_id: i64, vault_id: i64) -> Result<Value, AppError> {
+    let state: Option<String> = db.with(|conn| {
+        conn.query_row(
+            "SELECT state FROM vaults WHERE id = ?1 AND user_id = ?2",
+            [vault_id, user_id],
+            |row| row.get(0),
+        )
+        .optional()
+    })?;
+    // Un estado ilegible no debe impedir abrir la bóveda.
+    Ok(state
+        .and_then(|state| serde_json::from_str(&state).ok())
+        .unwrap_or_else(|| Value::Object(Default::default())))
+}
+
+fn store_state(db: &Db, user_id: i64, vault_id: i64, state: &Value) -> Result<(), AppError> {
+    db.with(|conn| {
+        conn.execute(
+            "UPDATE vaults SET state = ?1 WHERE id = ?2 AND user_id = ?3",
+            params![state.to_string(), vault_id, user_id],
+        )
+    })?;
+    Ok(())
 }
 
 /// Permite a la interfaz mostrar las imágenes de esta carpeta, y de ninguna otra.

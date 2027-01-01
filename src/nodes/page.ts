@@ -1,0 +1,47 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import katex from "katex";
+import "katex/dist/katex.min.css";
+import { openAttachment } from "./api";
+
+/** Qué hacer con los enlaces de una nota. */
+export type LinkActions = {
+  onOpen: (nodeId: number, newTab: boolean) => void;
+  /** Crea el nodo al que lleva un enlace pendiente: `carpeta/Nombre`. */
+  onCreate: (path: string) => void;
+  onTag: (tag: string) => void;
+  onError: (message: string) => void;
+};
+
+/** Sigue un enlace de los que genera Rust (markdown.rs). Devuelve `false` si no lleva a nada. */
+export function follow(link: HTMLElement, newTab: boolean, vaultId: number, actions: LinkActions) {
+  const { node, new: pending, tag, url, file } = link.dataset;
+  const fail = (e: unknown) => actions.onError(String(e));
+  if (node) actions.onOpen(Number(node), newTab);
+  else if (pending) actions.onCreate(pending);
+  else if (tag) actions.onTag(tag);
+  else if (url) openUrl(url).catch(fail);
+  else if (file) openAttachment(vaultId, file).catch(fail);
+  else return false;
+  return true;
+}
+
+/** Como en los navegadores: con Ctrl o con el botón central. */
+export const inNewTab = (event: { button: number; ctrlKey: boolean; metaKey: boolean }) =>
+  event.button === 1 || event.ctrlKey || event.metaKey;
+
+/** Añade lo que Rust no puede generar: rutas de las imágenes locales y fórmulas. */
+export function complete(page: HTMLElement, vaultPath: string) {
+  const separator = vaultPath.includes("\\") ? "\\" : "/";
+  for (const image of page.querySelectorAll<HTMLImageElement>("img[data-file]")) {
+    const file = image.dataset.file!.split("/").join(separator);
+    image.src = convertFileSrc(`${vaultPath}${separator}${file}`);
+  }
+  for (const formula of page.querySelectorAll<HTMLElement>(".math")) {
+    renderMath(formula, formula.textContent ?? "", formula.classList.contains("math-display"));
+  }
+}
+
+export function renderMath(element: HTMLElement, formula: string, displayMode: boolean) {
+  katex.render(formula, element, { displayMode, throwOnError: false });
+}

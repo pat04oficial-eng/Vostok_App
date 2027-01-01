@@ -1,12 +1,16 @@
+import type { Ref } from "react";
+
 type Props = {
   username: string;
   /** Sin bóveda abierta se muestra el nombre de la app. */
   vaultName?: string;
   onChangeVault: () => void;
   onLogout: () => void;
+  /** Hueco para los botones de la bóveda abierta. */
+  toolsRef: Ref<HTMLDivElement>;
 };
 
-export function TopBar({ username, vaultName, onChangeVault, onLogout }: Props) {
+export function TopBar({ username, vaultName, onChangeVault, onLogout, toolsRef }: Props) {
   return (
     <header className="topbar">
       {vaultName ? (
@@ -31,6 +35,7 @@ export function TopBar({ username, vaultName, onChangeVault, onLogout }: Props) 
       )}
       {/* Los nombres de usuario no admiten espacios: "ana_maria" se muestra como "ana maria". */}
       <span className="topbar-user">{username.replace(/_/g, " ").trim() || username}</span>
+      <div ref={toolsRef} className="topbar-tools" />
       <button type="button" onClick={onLogout}>
         Cerrar sesión
       </button>

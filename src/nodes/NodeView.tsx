@@ -1,23 +1,43 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Vault } from "../vaults/api";
-import { attachFiles, pasteImage, readNode, type VaultNode } from "./api";
+import { attachFiles, pasteImage, readNode, type Fragment, type Tag, type VaultNode } from "./api";
 import type { NodeDocument, SaveState } from "./document";
-import { MarkdownEditor, type EditorHandle } from "./MarkdownEditor";
+import type { Mode } from "./layout";
+import { MarkdownEditor, type EditorHandle, type EditorMemory, type Suggestion } from "./MarkdownEditor";
 import { MarkdownView } from "./MarkdownView";
+import { PropertiesPanel } from "./PropertiesPanel";
+import { parentOf } from "./tree";
 
-export type Mode = "edit" | "read";
+/** Lo que recuerda una pestaña de un nodo mientras no se ve. */
+export type NodeMemory = { editor?: EditorMemory; readerTop?: number };
+
+const MODES: [Mode, label: string, title: string][] = [
+  ["edit", "Editar", "Con formato mientras escribes (Ctrl+E)"],
+  ["source", "Código", "El Markdown tal como está en el archivo"],
+  ["read", "Leer", "Ctrl+E"],
+];
 
 type Props = {
   vault: Vault;
   node: VaultNode;
   document: NodeDocument;
-  titles: string[];
+  memory: NodeMemory;
+  /** Cambia cuando cambian otros nodos. */
+  revision: unknown;
+  suggestions: Suggestion[];
+  tags: Tag[];
   mode: Mode;
   /** Recién creado: se empieza escribiendo el nombre. */
   isNew: boolean;
+  /** Está en el panel en uso: recibe el teclado al aparecer. */
+  autoFocus: boolean;
+  /** Resultado de búsqueda que hay que dejar a la vista. */
+  target: Fragment | null;
+  onRevealed: () => void;
   onModeChange: (mode: Mode) => void;
-  onOpen: (nodeId: number) => void;
-  onFollow: (title: string) => void;
+  onOpen: (nodeId: number, newTab: boolean) => void;
+  onCreate: (path: string) => void;
+  onTag: (tag: string) => void;
   onRename: (title: string) => Promise<boolean>;
   onDelete: () => void;
   onError: (message: string) => void;
@@ -27,21 +47,33 @@ export function NodeView({
   vault,
   node,
   document: doc,
-  titles,
+  memory,
+  revision,
+  suggestions,
+  tags,
   mode,
   isNew,
+  autoFocus,
+  target,
+  onRevealed,
   onModeChange,
   onOpen,
-  onFollow,
+  onCreate,
+  onTag,
   onRename,
   onDelete,
   onError,
 }: Props) {
   const state = useSyncExternalStore(doc.subscribe, doc.getState);
-  const revision = useSyncExternalStore(doc.subscribe, doc.getRevision);
   const editor = useRef<EditorHandle>(null);
-  const confirmation = useRef<HTMLDialogElement>(null);
   const [inserting, setInserting] = useState(false);
+  const [addingProperty, setAddingProperty] = useState(false);
+
+  useEffect(() => {
+    if (!target || mode === "read") return;
+    editor.current!.reveal(target.line, target.from, target.to);
+    onRevealed();
+  }, [target, mode]);
 
   async function insert(load: () => Promise<string[]>) {
     setInserting(true);
@@ -63,8 +95,16 @@ export function NodeView({
     }
   }
 
+  const folder = parentOf(node.path);
+
+  const linkActions = { onOpen, onCreate, onTag, onError };
+  const properties = (
+    <PropertiesPanel document={doc} adding={addingProperty} onAdding={setAddingProperty} onTag={onTag} />
+  );
+
   return (
     <section className="node">
+      {folder && <p className="node-folder hint">{folder.split("/").join(" / ")}</p>}
       <header className="node-header">
         <TitleInput
           key={node.title}
@@ -74,19 +114,24 @@ export function NodeView({
           onDone={() => editor.current?.focus()}
         />
         <div className="segmented" role="group" aria-label="Modo">
-          <button type="button" aria-pressed={mode === "edit"} title="Ctrl+E" onClick={() => onModeChange("edit")}>
-            Editar
-          </button>
-          <button type="button" aria-pressed={mode === "read"} title="Ctrl+E" onClick={() => onModeChange("read")}>
-            Leer
-          </button>
+          {MODES.map(([value, label, title]) => (
+            <button
+              type="button"
+              key={value}
+              aria-pressed={mode === value}
+              title={title}
+              onClick={() => onModeChange(value)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
         <button
           type="button"
           className="icon-button"
           title="Eliminar nodo"
           aria-label="Eliminar nodo"
-          onClick={() => confirmation.current?.showModal()}
+          onClick={onDelete}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5" />
@@ -106,7 +151,7 @@ export function NodeView({
         </div>
       )}
 
-      {mode === "edit" ? (
+      {mode !== "read" ? (
         <>
           <div className="node-tools">
             <button type="button" onClick={() => editor.current?.startLink()}>
@@ -119,43 +164,43 @@ export function NodeView({
             >
               Insertar archivo…
             </button>
+            {mode === "edit" && (
+              <button type="button" onClick={() => setAddingProperty(true)}>
+                Añadir propiedad
+              </button>
+            )}
             <SaveStatus state={state} />
           </div>
+          {mode === "edit" && properties}
           <MarkdownEditor
-            key={revision}
             ref={editor}
-            initialText={doc.getText()}
-            autoFocus={!isNew}
-            titles={titles}
-            onChange={(text) => doc.change(text)}
+            vault={vault}
+            document={doc}
+            formatted={mode === "edit"}
+            revision={revision}
+            linkActions={linkActions}
+            memory={memory}
+            autoFocus={autoFocus && !isNew}
+            suggestions={suggestions}
+            tags={tags}
             onPasteImage={(image) => void insert(async () => [await pasteImage(vault.id, node.id, image)])}
           />
         </>
       ) : (
-        <MarkdownView
-          vault={vault}
-          nodeId={node.id}
-          text={doc.getText()}
-          onOpen={onOpen}
-          onFollow={onFollow}
-          onError={onError}
-        />
+        <>
+          {properties}
+          <MarkdownView
+            vault={vault}
+            document={doc}
+            revision={revision}
+            memory={memory}
+            autoFocus={autoFocus}
+            target={target}
+            onRevealed={onRevealed}
+            linkActions={linkActions}
+          />
+        </>
       )}
-
-      <dialog ref={confirmation} aria-labelledby="delete-question">
-        <form method="dialog">
-          <p id="delete-question">
-            ¿Enviar <strong>{node.title}</strong> a la papelera?
-          </p>
-          <p className="hint">Podrás recuperarlo desde la papelera del sistema.</p>
-          <div className="actions">
-            <button>Cancelar</button>
-            <button className="primary" onClick={onDelete}>
-              Enviar a la papelera
-            </button>
-          </div>
-        </form>
-      </dialog>
     </section>
   );
 }

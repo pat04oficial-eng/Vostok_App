@@ -13,6 +13,7 @@ function App() {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [vault, setVault] = useState<Vault | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tools, setTools] = useState<HTMLDivElement | null>(null);
   const leaveVault = useRef<() => Promise<boolean>>(async () => true);
 
   useEffect(() => {
@@ -62,10 +63,11 @@ function App() {
         vaultName={vault?.name}
         onChangeVault={() => void changeVault()}
         onLogout={() => void closeSession()}
+        toolsRef={setTools}
       />
       {vault ? (
         <Suspense>
-          <Workspace key={vault.id} vault={vault} leaveRef={leaveVault} />
+          <Workspace key={vault.id} vault={vault} toolbar={tools} leaveRef={leaveVault} />
         </Suspense>
       ) : (
         <main className="content">

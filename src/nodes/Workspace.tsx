@@ -1,204 +1,878 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { createPortal, flushSync } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Vault } from "../vaults/api";
-import { createNode, deleteNode, readNode, renameNode, syncVault, type VaultNode } from "./api";
-import { NodeDocument } from "./document";
-import { NodeList } from "./NodeList";
-import { NodeView, type Mode } from "./NodeView";
+import { Dialog } from "../ui/Dialog";
+import { saveVaultState, vaultState, type Vault, type VaultState } from "../vaults/api";
+import {
+  createFolder,
+  createNode,
+  deleteFolder,
+  deleteNode,
+  folderContents,
+  moveFolder,
+  moveNode,
+  renameFolder,
+  renameNode,
+  syncVault,
+  taggedNodes,
+  vaultTags,
+  type Contents,
+  type Fragment,
+  type Moved,
+  type Tag,
+  type VaultNode,
+} from "./api";
+import { DetailsPanel } from "./DetailsPanel";
+import { Documents, type NodeDocument } from "./document";
+import { FileTree } from "./FileTree";
+import type { MapMemory } from "./drawGraph";
+import type { TagColor } from "./MapColors";
+import * as tabs from "./layout";
+import type { Layout, Panes as PanesState, Tab, View } from "./layout";
+import type { Suggestion } from "./MarkdownEditor";
+import { NodeView, type NodeMemory } from "./NodeView";
+import { Panes, type PaneActions } from "./Panes";
+import { QuickOpen } from "./QuickOpen";
+import { SearchResults } from "./SearchResults";
+import { TagList } from "./TagList";
+import {
+  buildTree,
+  compare,
+  folderKey,
+  isInside,
+  nameOf,
+  nodeKey,
+  parentOf,
+  relocated,
+  visibleRows,
+  type Row,
+} from "./tree";
 
 const GraphView = lazy(() => import("./GraphView"));
 
 type Props = {
   vault: Vault;
+  /** Hueco de la barra superior para los botones que muestran u ocultan los paneles. */
+  toolbar: HTMLElement | null;
   /** Aquí se deja la función que guarda lo pendiente antes de salir de la bóveda. */
   leaveRef: RefObject<() => Promise<boolean>>;
 };
 
-const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" });
-const sortNodes = (nodes: VaultNode[]) =>
-  nodes.sort((a, b) => collator.compare(a.title, b.title) || collator.compare(a.path, b.path));
-/** Sin mayúsculas ni tildes, para que "pagina" encuentre "Página". */
-const searchable = (text: string) =>
-  text
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
+type Question = { confirm: string; onConfirm: () => void; body: ReactNode };
 
-export default function Workspace({ vault, leaveRef }: Props) {
-  const [nodes, setNodes] = useState<VaultNode[] | null>(null);
-  const [doc, setDoc] = useState<NodeDocument | null>(null);
-  const [view, setView] = useState<"node" | "map">("node");
-  const [mode, setMode] = useState<Mode>("edit");
+/** Lo que recuerda una pestaña de cada cosa que mostró. */
+type TabMemory = NodeMemory & { map?: MapMemory };
+
+const SAVE_STATE_MS = 400;
+const REOPENABLE = 20;
+const RECENT = 20;
+const UPDATE_TAGS_MS = 300;
+/** En ventanas más estrechas, el panel de detalles empieza oculto. */
+const DETAILS_FROM_WIDTH = 1100;
+
+const sameContents = (a: Contents, b: Contents) =>
+  a.nodes.length === b.nodes.length &&
+  a.folders.length === b.folders.length &&
+  a.nodes.every(({ id, path }, i) => id === b.nodes[i].id && path === b.nodes[i].path) &&
+  a.folders.every((path, i) => path === b.folders[i]);
+
+const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+
+export default function Workspace({ vault, toolbar, leaveRef }: Props) {
+  const [contents, setContents] = useState<Contents | null>(null);
+  const [expanded, setExpanded] = useState<ReadonlySet<string> | null>(null);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
+  const [question, setQuestion] = useState<Question | null>(null);
+  const [panes, setPanes] = useState<PanesState>(() => tabs.startPanes(tabs.newGroup()));
+  /** Aumenta cuando cambia el texto de alguna nota: puede haber enlaces o etiquetas nuevos. */
+  const [changes, setChanges] = useState(0);
   const [newId, setNewId] = useState<number | null>(null);
   const [query, setQuery] = useState("");
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [knownTags, setKnownTags] = useState<Tag[]>([]);
+  const [sidebar, setSidebar] = useState<"folders" | "tags">("folders");
+  /** Colores de las etiquetas en el mapa. */
+  const [colors, setColors] = useState<TagColor[]>([]);
+  /** Color de cada nodo en los mapas, como posición en la paleta. */
+  const [slots, setSlots] = useState<ReadonlyMap<number, number>>(new Map());
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [details, setDetails] = useState(() => innerWidth >= DETAILS_FROM_WIDTH);
+  /** Apartados plegados del panel de detalles. */
+  const [closedSections, setClosedSections] = useState<string[]>([]);
+  /** Últimos nodos usados, primero el más reciente. */
+  const [recent, setRecent] = useState<number[]>([]);
+  /** Resultado de búsqueda que hay que enseñar al abrir su nodo. */
+  const [target, setTarget] = useState<{ nodeId: number; fragment: Fragment } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const openDoc = useRef<NodeDocument | null>(null);
+  const [documents] = useState(() => new Documents(vault.id, () => setChanges((count) => count + 1)));
+  /** Lo último, para las acciones que esperan a Rust: el estado que capturaron ya puede ser viejo. */
+  const latest = useRef({ panes, contents, expanded });
+  const memory = useRef(new Map<string, TabMemory>());
+  const closed = useRef<Tab[]>([]);
   const opening = useRef(0);
+  const restored = useRef(false);
+  const savedState = useRef("");
+  const stateQueue = useRef<Promise<void>>(Promise.resolve());
 
-  const filtered = useMemo(() => {
-    const words = searchable(query).split(/\s+/).filter(Boolean);
-    return (nodes ?? []).filter(({ title }) => {
-      const text = searchable(title);
-      return words.every((word) => text.includes(word));
-    });
-  }, [nodes, query]);
-  const titles = useMemo(() => [...new Set((nodes ?? []).map(({ title }) => title))], [nodes]);
-  const node = nodes?.find(({ id }) => id === doc?.nodeId);
+  const nodes = contents?.nodes;
+  const tree = useMemo(() => contents && buildTree(contents.nodes, contents.folders), [contents]);
+  const rows = useMemo(() => (tree && expanded ? visibleRows(tree, expanded) : []), [tree, expanded]);
+  const suggestions = useMemo(() => suggest(nodes ?? []), [nodes]);
+  const nodesById = useMemo(() => new Map(nodes?.map((node) => [node.id, node])), [nodes]);
+  const revision = useMemo(() => ({}), [changes, contents]);
+  const current = tabs.focusedTab(panes);
+  /** Nodo de la pestaña en uso. Con el mapa a la vista, el último que se usó. */
+  const currentId = nodeIn(current) ?? nodeIn(tabs.targetTab(panes));
+  latest.current.contents = contents;
+  latest.current.expanded = expanded;
+  /** Lo que se recuerda tal cual. */
+  const view = useRef({ recent, sidebar, colors, sidebarHidden, details, closed: closedSections });
+  view.current = { recent, sidebar, colors, sidebarHidden, details, closed: closedSections };
 
   const fail = (e: unknown) => setMessage(String(e));
 
-  function show(next: NodeDocument | null) {
-    openDoc.current = next;
-    setDoc(next);
+  /** Cambia los paneles. Con `tabId`, el panel de esa pestaña pasa a ser el que está en uso. */
+  function update(change: (layout: Layout) => Layout, tabId?: string) {
+    const before = latest.current.panes;
+    const next = tabs.focusOn({ ...before, layout: change(before.layout) }, tabId);
+    if (next.layout === before.layout && next.focusedId === before.focusedId) return;
+    latest.current.panes = next;
+    setPanes(next);
   }
 
-  /** Guarda lo pendiente. Si no se puede, deja el nodo a la vista con el aviso. */
-  async function leave() {
-    if (!openDoc.current || (await openDoc.current.flush())) return true;
-    setView("node");
-    return false;
+  const memoryOf = (tab: Tab) => {
+    const key = `${tab.id}/${nodeIn(tab) ?? tab.view.kind}`;
+    if (!memory.current.has(key)) memory.current.set(key, {});
+    return memory.current.get(key)!;
+  };
+
+  /** Pone a la vista un nodo que no se pudo guardar, para que se vea el aviso. */
+  function reveal(nodeId: number) {
+    const { layout } = latest.current.panes;
+    const shows = (tab: Tab) => nodeIn(tab) === nodeId;
+    const tab = tabs.groupsOf(layout).map(tabs.activeTab).find(shows) ?? tabs.tabsOf(layout).find(shows);
+    if (tab) update((layout) => tabs.activate(layout, tab.id), tab.id);
+    else addTab(tabs.newTab({ kind: "node", nodeId }));
+  }
+
+  /** Guarda todo lo pendiente. Si no se puede, deja el nodo a la vista con el aviso. */
+  async function flush() {
+    const [unsaved] = await documents.flush();
+    if (unsaved !== undefined) reveal(unsaved);
+    return unsaved === undefined;
+  }
+
+  /** Guarda los nodos que dejarán de verse al cerrar estas pestañas o cambiar lo que muestran. */
+  async function release(...leaving: Tab[]) {
+    const staying = tabs.tabsOf(latest.current.panes.layout).filter((tab) => !leaving.some(({ id }) => id === tab.id));
+    for (const tab of leaving) {
+      const nodeId = nodeIn(tab);
+      if (nodeId === undefined || staying.some((other) => nodeIn(other) === nodeId)) continue;
+      const doc = documents.get(nodeId);
+      if (!doc || (await doc.flush())) continue;
+      reveal(nodeId);
+      return false;
+    }
+    return true;
   }
 
   /** Relee la carpeta, por si los archivos cambiaron con otro programa. */
   async function refresh() {
-    const current = openDoc.current;
-    if (current && !(await current.flush())) return;
-    const list = await syncVault(vault.id);
-    setNodes(sortNodes(list));
-    if (!current || openDoc.current !== current) return;
-    if (!list.some(({ id }) => id === current.nodeId)) return show(null);
-    const content = await readNode(vault.id, current.nodeId);
-    // Si se escribió algo mientras tanto, manda lo escrito.
-    if (current.getState() === "saved") current.load(content);
+    if (!(await flush())) return;
+    const next = await syncVault(vault.id);
+    if (!restored.current) await restore(next);
+    setContents((current) => (current && sameContents(current, next) ? current : next));
+    if (next.changed) setChanges((count) => count + 1);
+    const ids = new Set(next.nodes.map(({ id }) => id));
+    update((layout) => tabs.keepNodes(layout, (nodeId) => ids.has(nodeId)));
+    documents.discard(documents.ids().filter((nodeId) => !ids.has(nodeId)));
+    await documents.reload();
   }
 
-  async function open(nodeId: number) {
+  /** La primera vez, deja la bóveda como estaba la última vez que se usó. */
+  async function restore({ nodes }: Contents) {
+    const state = await vaultState(vault.id);
+    if (restored.current) return;
+    restored.current = true;
+    const ids = new Map(nodes.map(({ id, path }) => [path, id]));
+    latest.current.panes = tabs.startPanes(
+      tabs.fromSaved(state.layout, (path) => ids.get(path)),
+      state.focused,
+    );
+    setPanes(latest.current.panes);
+    setExpanded(new Set(state.expanded));
+    setSidebar(state.sidebar ?? "folders");
+    setColors(state.colors ?? []);
+    setSidebarHidden(state.sidebarHidden ?? false);
+    setDetails((details) => state.details ?? details);
+    setClosedSections(state.closed ?? []);
+    setRecent((state.recent ?? []).map((path) => ids.get(path)).filter((id) => id !== undefined));
+  }
+
+  /** Guarda cómo está la bóveda, si cambió. Siempre de uno en uno, para que gane el último. */
+  function saveState() {
+    const { panes, contents, expanded } = latest.current;
+    const { recent, ...rest } = view.current;
+    if (!restored.current || !contents || !expanded) return stateQueue.current;
+    const paths = new Map(contents.nodes.map(({ id, path }) => [id, path]));
+    const state: VaultState = {
+      ...rest,
+      expanded: [...expanded],
+      layout: tabs.toSaved(panes.layout, (nodeId) => paths.get(nodeId)),
+      focused: tabs.groupsOf(panes.layout).findIndex(({ id }) => id === panes.focusedId),
+      recent: recent.map((id) => paths.get(id)).filter((path) => path !== undefined),
+    };
+    const text = JSON.stringify(state);
+    if (text !== savedState.current) {
+      savedState.current = text;
+      stateQueue.current = stateQueue.current.then(() => saveVaultState(vault.id, state)).catch(fail);
+    }
+    return stateQueue.current;
+  }
+
+  async function leave() {
+    if (!(await flush())) return false;
+    await saveState();
+    return true;
+  }
+
+  function expand(...folders: string[]) {
+    setExpanded((current) => {
+      const next = new Set(current);
+      for (let folder of folders) for (; folder; folder = parentOf(folder)) next.add(folder);
+      return next;
+    });
+  }
+
+  function toggle(folder: string, open?: boolean) {
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (open ?? !next.has(folder)) next.add(folder);
+      else next.delete(folder);
+      return next;
+    });
+  }
+
+  async function open(nodeId: number, newTab = false, path = nodesById.get(nodeId)?.path, fragment?: Fragment) {
     const request = ++opening.current;
     setMessage(null);
-    if (openDoc.current?.nodeId === nodeId) return setView("node");
     try {
-      if (!(await leave())) return;
-      const content = await readNode(vault.id, nodeId);
+      await documents.load(nodeId);
       // Solo cuenta el último nodo en el que se hizo clic.
       if (request !== opening.current) return;
-      show(new NodeDocument(vault.id, nodeId, content));
-      setView("node");
+      const { panes } = latest.current;
+      const view: View = { kind: "node", nodeId };
+      const target = newTab ? undefined : tabs.targetTab(panes);
+      const group = target ? tabs.groupWithTab(panes.layout, target.id)! : tabs.focusedGroup(panes);
+      const already = group.tabs.find((tab) => tabs.sameView(tab.view, view));
+      if (already) activate(already.id);
+      else if (!target) addTab(tabs.newTab(view, tabs.focusedTab(panes).mode));
+      else if (await release(target)) {
+        update((layout) => tabs.activate(tabs.navigate(layout, target.id, view), target.id), target.id);
+      } else return;
+      setActiveKey(nodeKey(nodeId));
+      if (path) expand(parentOf(path));
+      if (fragment) setTarget({ nodeId, fragment });
     } catch (e) {
       fail(e);
       refresh().catch(fail);
     }
   }
 
-  async function create(title: string | null) {
+  function activate(tabId: string) {
+    update((layout) => tabs.activate(layout, tabId), tabId);
+    const nodeId = nodeIn(tabs.tabsOf(latest.current.panes.layout).find(({ id }) => id === tabId));
+    if (nodeId !== undefined) setActiveKey(nodeKey(nodeId));
+  }
+
+  function addTab(tab: Tab, groupId = latest.current.panes.focusedId) {
+    update((layout) => tabs.addTab(layout, groupId, tab), tab.id);
+  }
+
+  async function closeTabs(...leaving: Tab[]) {
+    if (!(await release(...leaving))) return;
+    closed.current = [...closed.current, ...leaving.filter(({ view }) => view.kind !== "empty")].slice(-REOPENABLE);
+    update((layout) => leaving.reduce((layout, { id }) => tabs.closeTab(layout, id), layout));
+    for (const key of memory.current.keys()) {
+      if (leaving.some(({ id }) => key.startsWith(`${id}/`))) memory.current.delete(key);
+    }
+  }
+
+  function reopenTab() {
+    const tab = closed.current.pop();
+    const nodeId = nodeIn(tab);
+    if (!tab) return;
+    if (nodeId !== undefined && !nodesById.has(nodeId)) return reopenTab();
+    addTab(tabs.newTab(tab.view, tab.mode));
+  }
+
+  /** Atrás o adelante en lo que mostró una pestaña. */
+  async function travel(tab: Tab, step: typeof tabs.goBack) {
+    if (await release(tab)) update((layout) => step(layout, tab.id), tab.id);
+  }
+
+  function split(side: tabs.Side, tab: Tab) {
+    const copy = tabs.newTab(tab.view, tab.mode);
+    const group = tabs.groupWithTab(latest.current.panes.layout, tab.id);
+    if (group) update((layout) => tabs.splitGroup(layout, group.id, side, copy).layout, copy.id);
+  }
+
+  const paneActions: PaneActions = {
+    focus(groupId) {
+      const group = tabs.groupsOf(latest.current.panes.layout).find(({ id }) => id === groupId);
+      if (group) update((layout) => layout, group.activeId);
+    },
+    activate,
+    close: (tabId) => void closeTabs(...tabs.tabsOf(panes.layout).filter(({ id }) => id === tabId)),
+    add: (groupId) => addTab(tabs.newTab(undefined, current.mode), groupId),
+    split(groupId) {
+      const group = tabs.groupsOf(panes.layout).find(({ id }) => id === groupId);
+      if (group) split("right", tabs.activeTab(group));
+    },
+    back: (tab) => void travel(tab, tabs.goBack),
+    forward: (tab) => void travel(tab, tabs.goForward),
+    move: (tabId, groupId, index) => update((layout) => tabs.moveTab(layout, tabId, groupId, index), tabId),
+    splitWith: (tabId, groupId, side) =>
+      update((layout) => tabs.splitWithTab(layout, tabId, groupId, side)?.layout ?? layout, tabId),
+    resize: (splitId, index, size) => update((layout) => tabs.resize(layout, splitId, index, size)),
+  };
+
+  function tabMenu(tab: Tab) {
+    const others = tabs.groupWithTab(panes.layout, tab.id)?.tabs.filter(({ id }) => id !== tab.id) ?? [];
+    return [
+      { label: "Cerrar", action: () => void closeTabs(tab) },
+      ...(others.length > 0 ? [{ label: "Cerrar las demás", action: () => void closeTabs(...others) }] : []),
+      { label: "Dividir a la derecha", action: () => split("right", tab) },
+      { label: "Dividir hacia abajo", action: () => split("bottom", tab) },
+    ];
+  }
+
+  function labelOf({ view }: Tab) {
+    if (view.kind === "map") return { title: "Mapa" };
+    const node = view.kind === "node" ? nodesById.get(view.nodeId) : undefined;
+    return node ? { title: node.title, hint: node.path } : { title: "Nueva pestaña" };
+  }
+
+  function searchTag(tag: string) {
+    setSidebarHidden(false);
+    setQuery(`#${tag} `);
+  }
+
+  function showMap() {
+    const { panes } = latest.current;
+    const active = tabs.focusedTab(panes);
+    const view: View = { kind: "map" };
+    const already = tabs.tabsOf(panes.layout).find((tab) => tab.view.kind === "map");
+    if (already) activate(already.id);
+    else if (active.view.kind === "empty") update((layout) => tabs.navigate(layout, active.id, view), active.id);
+    else addTab(tabs.newTab(view, active.mode));
+  }
+
+  async function create(folder: string, title: string | null) {
     setMessage(null);
     try {
-      const created = await createNode(vault.id, title);
-      setNodes((list) => sortNodes([...(list ?? []), created]));
+      const created = await createNode(vault.id, folder, title);
+      await refresh();
       setQuery("");
-      setMode("edit");
       setNewId(title === null ? created.id : null);
-      await open(created.id);
+      await open(created.id, false, created.path);
+      const tab = tabs.focusedTab(latest.current.panes);
+      if (nodeIn(tab) === created.id) update((layout) => tabs.setMode(layout, tab.id, "edit"));
     } catch (e) {
       fail(e);
     }
   }
 
-  function follow(title: string) {
-    const key = title.toLowerCase();
-    const matches = (nodes ?? []).filter((n) => n.title.toLowerCase() === key);
-    const target = matches.sort((a, b) => a.path.length - b.path.length)[0];
-    void (target ? open(target.id) : create(title));
+  /** Crea el nodo de un enlace pendiente. Sin carpeta, junto a la nota que lo enlaza. */
+  function createFromLink(link: string, from: VaultNode) {
+    const path = link.replace(/\.md$/i, "");
+    const folder = path.includes("/") ? parentOf(path).replace(/^\//, "") : parentOf(from.path);
+    void create(folder, nameOf(path));
   }
 
-  async function rename(nodeId: number, title: string) {
+  async function addFolder(parent: string) {
     setMessage(null);
     try {
-      if (!(await leave())) return false;
-      const { notUpdated } = await renameNode(vault.id, nodeId, title);
-      setNewId(null);
+      const path = await createFolder(vault.id, parent);
       await refresh();
-      if (notUpdated.length > 0) {
-        setMessage(`No se pudieron actualizar los enlaces en: ${notUpdated.join(", ")}.`);
+      setQuery("");
+      expand(parent);
+      setActiveKey(folderKey(path));
+      setRenamingKey(folderKey(path));
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  /** Mueve o renombra, y avisa si algún enlace no se pudo actualizar. */
+  async function reorganize(change: () => Promise<Moved>) {
+    setMessage(null);
+    try {
+      if (!(await flush())) return null;
+      const moved = await change();
+      await refresh();
+      if (moved.notUpdated.length > 0) {
+        setMessage(`No se pudieron actualizar todos los enlaces en: ${moved.notUpdated.join(", ")}.`);
       }
-      return true;
+      return moved;
     } catch (e) {
       fail(e);
-      return false;
+      return null;
     }
   }
 
-  async function remove(nodeId: number) {
+  async function renameOpenNode(nodeId: number, title: string) {
+    const moved = await reorganize(() => renameNode(vault.id, nodeId, title));
+    if (moved) setNewId(null);
+    return moved !== null;
+  }
+
+  async function changeFolder(path: string, change: () => Promise<Moved>) {
+    const moved = await reorganize(change);
+    if (!moved) return;
+    setExpanded((current) => new Set([...(current ?? [])].map((open) => relocated(open, path, moved.path))));
+    expand(parentOf(moved.path));
+    setActiveKey(folderKey(moved.path));
+  }
+
+  function rename({ node, folder }: Row, name: string) {
+    if (node) void renameOpenNode(node.id, name);
+    else void changeFolder(folder, () => renameFolder(vault.id, folder, name));
+  }
+
+  async function move({ node, folder }: Row, into: string) {
+    if (!node) return changeFolder(folder, () => moveFolder(vault.id, folder, into));
+    if (await reorganize(() => moveNode(vault.id, node.id, into))) {
+      expand(into);
+      setActiveKey(nodeKey(node.id));
+    }
+  }
+
+  function askWhereToMove(row: Row) {
+    const from = row.node ? row.folder : parentOf(row.folder);
+    const options = ["", ...(tree?.keys() ?? [])]
+      .filter((path, i, all) => all.indexOf(path) === i && path !== from)
+      .filter((path) => row.node || (path !== row.folder && !isInside(path, row.folder)))
+      .sort(compare);
+    let into = options[0];
+    setQuestion({
+      confirm: "Mover",
+      onConfirm: () => into !== undefined && void move(row, into),
+      body: (
+        <label>
+          <span id="question">Mover «{row.node?.title ?? nameOf(row.folder)}» a</span>
+          <select size={8} defaultValue={into} onChange={(e) => (into = e.target.value)}>
+            {options.map((path) => (
+              <option key={path} value={path}>
+                {path || "Raíz de la bóveda"}
+              </option>
+            ))}
+          </select>
+        </label>
+      ),
+    });
+  }
+
+  function askToDeleteNode({ id, title }: VaultNode) {
+    setQuestion({
+      confirm: "Enviar a la papelera",
+      onConfirm: () => void remove(() => deleteNode(vault.id, id), [id]),
+      body: (
+        <>
+          <p id="question">
+            ¿Enviar <strong>{title}</strong> a la papelera?
+          </p>
+          <p className="hint">Podrás recuperarlo desde la papelera del sistema.</p>
+        </>
+      ),
+    });
+  }
+
+  async function askToDelete({ node, folder }: Row) {
+    if (node) return askToDeleteNode(node);
     setMessage(null);
     try {
-      await leave();
-      await deleteNode(vault.id, nodeId);
-      show(null);
+      const { nodes, files } = await folderContents(vault.id, folder);
+      const inside = [
+        nodes && plural(nodes, "nodo", "nodos"),
+        files && plural(files, "archivo más", "archivos más"),
+      ].filter(Boolean);
+      setQuestion({
+        confirm: "Enviar a la papelera",
+        onConfirm: () =>
+          void remove(
+            () => deleteFolder(vault.id, folder),
+            [...nodesById.values()].filter(({ path }) => isInside(path, folder)).map(({ id }) => id),
+          ),
+        body: (
+          <>
+            <p id="question">
+              ¿Enviar la carpeta <strong>{nameOf(folder)}</strong> a la papelera?
+            </p>
+            <p className="hint">
+              {inside.length > 0 ? `Contiene ${inside.join(" y ")}. ` : "Está vacía. "}
+              Podrás recuperarla desde la papelera del sistema.
+            </p>
+          </>
+        ),
+      });
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  async function remove(action: () => Promise<void>, nodeIds: number[]) {
+    setMessage(null);
+    try {
+      await documents.flush();
+      await action();
+      documents.discard(nodeIds);
       await refresh();
     } catch (e) {
       fail(e);
     }
   }
 
-  async function showMap() {
-    if (await leave()) setView("map");
+  const menuFor = (row: Row | null) => [
+    ...(row?.node
+      ? [{ label: "Abrir en una pestaña nueva", action: () => void open(row.node!.id, true) }]
+      : [
+          { label: "Nuevo nodo", action: () => void create(row?.folder ?? "", null) },
+          { label: "Nueva carpeta", action: () => void addFolder(row?.folder ?? "") },
+        ]),
+    ...(row
+      ? [
+          { label: "Cambiar nombre", action: () => setRenamingKey(row.key) },
+          { label: "Mover a…", action: () => askWhereToMove(row) },
+          { label: "Eliminar", action: () => void askToDelete(row) },
+        ]
+      : []),
+  ];
+  /** Carpeta elegida en el árbol, o la del nodo elegido, aunque ahora no se vea. */
+  const activeFolder =
+    rows.find(({ key }) => key === activeKey)?.folder ??
+    (currentId !== undefined && activeKey === nodeKey(currentId) ? parentOf(nodesById.get(currentId)?.path ?? "") : "");
+
+  /** Atajos de teclado. Devuelve `false` si la tecla no es ninguno. */
+  function shortcut(e: KeyboardEvent) {
+    const key = e.key.toLowerCase();
+    if (e.altKey) {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return false;
+      if (key === "arrowleft") void travel(current, tabs.goBack);
+      else if (key === "arrowright") void travel(current, tabs.goForward);
+      else return false;
+      return true;
+    }
+    if (!e.ctrlKey && !e.metaKey) return false;
+    const group = tabs.focusedGroup(panes);
+    switch (e.shiftKey ? `mayús+${key}` : key) {
+      case "e":
+        update((layout) => tabs.setMode(layout, current.id, current.mode === "read" ? "edit" : "read"));
+        return true;
+      case "o":
+        setQuickOpen(true);
+        return true;
+      case "mayús+f":
+        // Oculta no puede recibir el cursor.
+        flushSync(() => setSidebarHidden(false));
+        search.current!.focus();
+        search.current!.select();
+        return true;
+      case "mayús+b":
+        setSidebarHidden(!sidebarHidden);
+        return true;
+      case "mayús+l":
+        setDetails(!details);
+        return true;
+      case "n":
+        void create(activeFolder, null);
+        return true;
+      case "t":
+        addTab(tabs.newTab(undefined, current.mode));
+        return true;
+      case "w":
+        void closeTabs(current);
+        return true;
+      case "mayús+t":
+        reopenTab();
+        return true;
+      case "mayús+d":
+        split("right", current);
+        return true;
+      case "tab":
+      case "mayús+tab": {
+        const at = group.tabs.indexOf(current) + (e.shiftKey ? -1 : 1);
+        activate(group.tabs[(at + group.tabs.length) % group.tabs.length].id);
+        return true;
+      }
+      default:
+        return false;
+    }
   }
+
+  const search = useRef<HTMLInputElement>(null);
+  const handlers = useRef({ shortcut, leave, refresh, saveState });
+  handlers.current = { shortcut, leave, refresh, saveState };
 
   useEffect(() => {
-    leaveRef.current = leave;
-    refresh().catch(fail);
+    leaveRef.current = () => handlers.current.leave();
+    const reload = () => void handlers.current.refresh().catch(fail);
+    reload();
 
-    const onFocus = () => void refresh().catch(fail);
-    const onBlur = () => void openDoc.current?.flush();
+    const onBlur = () => void documents.flush();
+    // En la captura, para llegar antes que el editor y que los atajos del propio navegador.
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "e") {
-        e.preventDefault();
-        setMode((mode) => (mode === "edit" ? "read" : "edit"));
-      }
+      if (document.querySelector("dialog[open]") || !handlers.current.shortcut(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
     };
-    window.addEventListener("focus", onFocus);
+    window.addEventListener("focus", reload);
     window.addEventListener("blur", onBlur);
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
 
     let warned = false;
     const closing = getCurrentWindow().onCloseRequested(async (event) => {
-      if (warned || (await leave())) return;
+      if (warned || (await handlers.current.leave())) return;
       warned = true;
       event.preventDefault();
       setMessage("Hay cambios sin guardar. Vuelve a cerrar la ventana si quieres salir sin guardarlos.");
     });
     return () => {
       leaveRef.current = async () => true;
-      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("focus", reload);
       window.removeEventListener("blur", onBlur);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
       void closing.then((stop) => stop());
     };
   }, [vault.id]);
 
+  useEffect(() => {
+    documents.keep(new Set(tabs.tabsOf(panes.layout).map(nodeIn).filter((id) => id !== undefined)));
+  }, [panes.layout]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => void handlers.current.saveState(), SAVE_STATE_MS);
+    return () => clearTimeout(timer);
+  }, [panes, expanded, contents, ...Object.values(view.current)]);
+
+  useEffect(() => {
+    if (!contents) return;
+    let current = true;
+    const timer = setTimeout(() => {
+      vaultTags(vault.id).then((tags) => current && setKnownTags(tags), fail);
+    }, UPDATE_TAGS_MS);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [revision]);
+
+  useEffect(() => {
+    if (colors.length === 0) return setSlots(new Map());
+    let current = true;
+    const names = colors.map(({ tag }) => tag);
+    taggedNodes(vault.id, names).then((found) => {
+      if (current) setSlots(new Map(Object.entries(found).map(([id, i]) => [Number(id), colors[i].slot])));
+    }, fail);
+    return () => {
+      current = false;
+    };
+  }, [colors, revision]);
+
+  const usedId = nodeIn(current);
+  useEffect(() => {
+    if (usedId !== undefined) setRecent((recent) => [usedId, ...recent.filter((id) => id !== usedId)].slice(0, RECENT));
+  }, [usedId]);
+
+  function content(tab: Tab, focused: boolean) {
+    const { view, mode } = tab;
+    if (view.kind === "map") {
+      return (
+        <Suspense>
+          <GraphView
+            key={tab.id}
+            vaultId={vault.id}
+            currentId={currentId}
+            revision={revision}
+            memory={memoryOf(tab)}
+            tags={knownTags}
+            slots={slots}
+            colors={colors}
+            onColors={setColors}
+            onOpen={(id, newTab) => void open(id, newTab)}
+            onError={fail}
+          />
+        </Suspense>
+      );
+    }
+    const node = view.kind === "node" ? nodesById.get(view.nodeId) : undefined;
+    if (!node) {
+      return (
+        nodes && (
+          <div className="empty">
+            <p>{nodes.length === 0 ? "Esta bóveda aún no tiene nodos." : "Elige un nodo o crea uno nuevo."}</p>
+            <p className="hint">Ctrl+O busca por nombre · Ctrl+N crea un nodo</p>
+            <p className="path">{vault.path}</p>
+          </div>
+        )
+      );
+    }
+    return (
+      <Loaded key={`${tab.id}/${node.id}`} documents={documents} nodeId={node.id} onError={fail}>
+        {(doc) => (
+          <NodeView
+            vault={vault}
+            node={node}
+            document={doc}
+            memory={memoryOf(tab)}
+            revision={revision}
+            suggestions={suggestions}
+            tags={knownTags}
+            mode={mode}
+            isNew={newId === node.id}
+            autoFocus={focused}
+            target={focused && target?.nodeId === node.id ? target.fragment : null}
+            onRevealed={() => setTarget(null)}
+            onModeChange={(mode) => update((layout) => tabs.setMode(layout, tab.id, mode))}
+            onOpen={(id, newTab) => void open(id, newTab)}
+            onCreate={(path) => createFromLink(path, node)}
+            onTag={searchTag}
+            onRename={(title) => renameOpenNode(node.id, title)}
+            onDelete={() => askToDeleteNode(node)}
+            onError={fail}
+          />
+        )}
+      </Loaded>
+    );
+  }
+
+  const currentNode = currentId === undefined ? undefined : nodesById.get(currentId);
+
   return (
     <div className="workspace">
-      <aside className="sidebar">
+      {toolbar &&
+        createPortal(
+          <>
+            <button
+              type="button"
+              className="icon-button"
+              title="Barra lateral (Ctrl+Mayús+B)"
+              aria-label="Barra lateral"
+              aria-pressed={!sidebarHidden}
+              onClick={() => setSidebarHidden(!sidebarHidden)}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 5h18v14H3zM9 5v14" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              title="Detalles de la nota (Ctrl+Mayús+L)"
+              aria-label="Detalles"
+              aria-pressed={details}
+              onClick={() => setDetails(!details)}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 5h18v14H3zM15 5v14" />
+              </svg>
+            </button>
+          </>,
+          toolbar,
+        )}
+      <aside className="sidebar" hidden={sidebarHidden}>
         <div className="sidebar-tools">
-          <button type="button" className="primary" onClick={() => void create(null)}>
+          <button type="button" className="primary" onClick={() => void create(activeFolder, null)}>
             Nuevo nodo
           </button>
           <button
             type="button"
-            aria-pressed={view === "map"}
-            onClick={() => (view === "map" ? setView("node") : void showMap())}
+            className="icon-button"
+            title="Nueva carpeta"
+            aria-label="Nueva carpeta"
+            onClick={() => void addFolder(activeFolder)}
           >
-            Mapa
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 19V5h6l2 3h10v11zM12 11v5M9.5 13.5h5" />
+            </svg>
+          </button>
+          <button type="button" className="icon-button" title="Mapa de nodos" aria-label="Mapa" onClick={showMap}>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 7.5l7.5 3M7.5 16l8-3.5" />
+              <circle cx="5.5" cy="6.5" r="2.5" />
+              <circle cx="18" cy="11.5" r="2.5" />
+              <circle cx="5.5" cy="17" r="2.5" />
+            </svg>
           </button>
         </div>
         <input
+          ref={search}
           type="search"
-          placeholder="Buscar nodo"
-          aria-label="Buscar nodo"
+          placeholder="Buscar en las notas"
+          aria-label="Buscar en las notas"
+          title={'Ctrl+Mayús+F\n"frase exacta"   #etiqueta   -palabra para excluir'}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            const first = document.querySelector<HTMLElement>(".sidebar .results button");
+            if (!first || (e.key !== "ArrowDown" && e.key !== "Enter")) return;
+            e.preventDefault();
+            if (e.key === "Enter") first.click();
+            else first.focus();
+          }}
         />
-        <NodeList nodes={filtered} selectedId={doc?.nodeId} onOpen={(id) => void open(id)} />
-        {nodes && <p className="hint">{nodes.length === 1 ? "1 nodo" : `${nodes.length} nodos`}</p>}
+        <div className="segmented sidebar-views" role="group" aria-label="Ver">
+          <button type="button" aria-pressed={sidebar === "folders"} onClick={() => setSidebar("folders")}>
+            Carpetas
+          </button>
+          <button type="button" aria-pressed={sidebar === "tags"} onClick={() => setSidebar("tags")}>
+            Etiquetas
+          </button>
+        </div>
+        <datalist id="vault-tags">
+          {knownTags.map(({ name }) => (
+            <option key={name} value={name} />
+          ))}
+        </datalist>
+        {query.trim() ? (
+          <SearchResults
+            vaultId={vault.id}
+            query={query}
+            revision={revision}
+            currentId={currentId}
+            onOpen={({ id, path }, newTab, fragment) => void open(id, newTab, path, fragment)}
+            onError={fail}
+          />
+        ) : sidebar === "tags" ? (
+          <TagList tags={knownTags} onTag={searchTag} />
+        ) : (
+          <FileTree
+            rows={rows}
+            expanded={expanded ?? new Set()}
+            currentKey={currentId === undefined ? undefined : nodeKey(currentId)}
+            activeKey={activeKey}
+            renamingKey={renamingKey}
+            onActivate={setActiveKey}
+            onToggle={toggle}
+            onOpen={(id, newTab) => void open(id, newTab)}
+            onStartRename={setRenamingKey}
+            onRename={rename}
+            onMove={(row, into) => void move(row, into)}
+            onDelete={(row) => void askToDelete(row)}
+            menuFor={menuFor}
+          />
+        )}
+        <p className="hint">{nodes ? plural(nodes.length, "nodo", "nodos") : "Leyendo la bóveda…"}</p>
       </aside>
 
       <main className="workspace-main">
@@ -210,35 +884,86 @@ export default function Workspace({ vault, leaveRef }: Props) {
             </button>
           </div>
         )}
-        {view === "map" ? (
-          <Suspense>
-            <GraphView vaultId={vault.id} currentId={doc?.nodeId} onOpen={(id) => void open(id)} onError={fail} />
-          </Suspense>
-        ) : doc && node ? (
-          <NodeView
-            key={doc.nodeId}
-            vault={vault}
-            node={node}
-            document={doc}
-            titles={titles}
-            mode={mode}
-            isNew={newId === doc.nodeId}
-            onModeChange={setMode}
-            onOpen={(id) => void open(id)}
-            onFollow={follow}
-            onRename={(title) => rename(node.id, title)}
-            onDelete={() => void remove(node.id)}
-            onError={fail}
-          />
-        ) : (
-          nodes && (
-            <div className="empty">
-              <p>{nodes.length === 0 ? "Esta bóveda aún no tiene nodos." : "Elige un nodo o crea uno nuevo."}</p>
-              <p className="path">{vault.path}</p>
-            </div>
-          )
-        )}
+        <Panes
+          layout={panes.layout}
+          focusedId={panes.focusedId}
+          actions={paneActions}
+          labelOf={labelOf}
+          menuFor={tabMenu}
+        >
+          {content}
+        </Panes>
       </main>
+
+      {details && currentNode && (
+        <Loaded key={currentNode.id} documents={documents} nodeId={currentNode.id} onError={fail}>
+          {(doc) => (
+            <DetailsPanel
+              vaultId={vault.id}
+              node={currentNode}
+              document={doc}
+              revision={revision}
+              slots={slots}
+              closed={closedSections}
+              onClosed={setClosedSections}
+              onOpen={(id, newTab, path, fragment) => void open(id, newTab, path, fragment)}
+              onError={fail}
+            />
+          )}
+        </Loaded>
+      )}
+      {details && !currentNode && <aside className="details" aria-label="Detalles" />}
+
+      {quickOpen && (
+        <QuickOpen
+          nodes={nodes ?? []}
+          // Sin la que ya se está viendo: lo normal es querer volver a otra.
+          recent={recent.filter((id) => id !== currentId)}
+          onOpen={(id, newTab) => void open(id, newTab)}
+          onCreate={(title) => void create(activeFolder, title)}
+          onClose={() => setQuickOpen(false)}
+        />
+      )}
+      {question && (
+        <Dialog confirm={question.confirm} onConfirm={question.onConfirm} onClose={() => setQuestion(null)}>
+          {question.body}
+        </Dialog>
+      )}
     </div>
   );
+}
+
+const nodeIn = (tab: Tab | undefined) => (tab?.view.kind === "node" ? tab.view.nodeId : undefined);
+
+type LoadedProps = {
+  documents: Documents;
+  nodeId: number;
+  onError: (e: unknown) => void;
+  children: (doc: NodeDocument) => ReactNode;
+};
+
+/** Lee el nodo del disco si aún no estaba abierto. */
+function Loaded({ documents, nodeId, onError, children }: LoadedProps) {
+  const [doc, setDoc] = useState(() => documents.get(nodeId));
+  useEffect(() => {
+    let current = true;
+    if (!doc) documents.load(nodeId).then((loaded) => current && setDoc(loaded), onError);
+    return () => {
+      current = false;
+    };
+  }, []);
+  return doc && children(doc);
+}
+
+/** Lo que se ofrece al escribir `[[`. Si el nombre se repite, el enlace lleva también la ruta. */
+function suggest(nodes: VaultNode[]): Suggestion[] {
+  const count = new Map<string, number>();
+  for (const { title } of nodes) count.set(title.toLowerCase(), (count.get(title.toLowerCase()) ?? 0) + 1);
+  return nodes
+    .map(({ title, path }) => {
+      const folder = parentOf(path);
+      const repeated = count.get(title.toLowerCase())! > 1;
+      return { title, folder, insert: repeated ? `${folder}/${title}` : title };
+    })
+    .sort((a, b) => compare(a.title, b.title) || compare(a.folder, b.folder));
 }

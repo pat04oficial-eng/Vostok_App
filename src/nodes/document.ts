@@ -1,14 +1,18 @@
-import { saveNode, type NodeContent } from "./api";
+import { readNode, saveNode, type NodeContent } from "./api";
 
 /** `conflict`: el archivo cambió fuera de Vostok y hay que elegir qué versión conservar. */
 export type SaveState = "saved" | "pending" | "conflict" | { error: string };
 
 const AUTOSAVE_MS = 600;
 
-/** Texto de un nodo abierto. Se guarda solo, de uno en uno y sin pisar cambios externos. */
+/** La interfaz trabaja con saltos de línea de Unix. Rust conserva al guardar los del archivo. */
+const unixLines = (text: string) => text.replace(/\r\n?/g, "\n");
+
+/**
+ * Texto de un nodo abierto. Se guarda solo, de uno en uno y sin pisar cambios externos.
+ * Puede mostrarse en varios sitios a la vez: todos se enteran de cada cambio.
+ */
 export class NodeDocument {
-  /** Cambia al recargar desde el disco, para que el editor se vuelva a montar. */
-  private revision = 0;
   private text: string;
   private savedText: string;
   private version: string;
@@ -21,8 +25,9 @@ export class NodeDocument {
     readonly vaultId: number,
     readonly nodeId: number,
     initial: NodeContent,
+    private onSaved: () => void,
   ) {
-    this.text = this.savedText = initial.content;
+    this.text = this.savedText = unixLines(initial.content);
     this.version = initial.version;
   }
 
@@ -32,13 +37,13 @@ export class NodeDocument {
   };
   getState = () => this.state;
   getText = () => this.text;
-  getRevision = () => this.revision;
 
   change(text: string) {
+    if (text === this.text) return;
     this.text = text;
-    if (this.state === "conflict") return;
-    this.setState("pending");
     clearTimeout(this.timer);
+    if (this.state === "conflict") return this.setState("conflict");
+    this.setState("pending");
     this.timer = setTimeout(() => void this.flush(), AUTOSAVE_MS);
   }
 
@@ -56,9 +61,8 @@ export class NodeDocument {
   load({ content, version }: NodeContent) {
     if (version === this.version && this.state === "saved") return;
     clearTimeout(this.timer);
-    this.text = this.savedText = content;
+    this.text = this.savedText = unixLines(content);
     this.version = version;
-    this.revision++;
     this.setState("saved");
   }
 
@@ -79,6 +83,7 @@ export class NodeDocument {
         this.version = result.version;
         this.savedText = text;
         force = false;
+        this.onSaved();
       }
       this.setState("saved");
     } catch (e) {
@@ -89,5 +94,66 @@ export class NodeDocument {
   private setState(state: SaveState) {
     this.state = state;
     this.listeners.forEach((listener) => listener());
+  }
+}
+
+/** Nodos abiertos de una bóveda, uno por archivo aunque se vea en varias pestañas. */
+export class Documents {
+  private open = new Map<number, NodeDocument>();
+  private loading = new Map<number, Promise<NodeDocument>>();
+
+  constructor(
+    private vaultId: number,
+    private onSaved: () => void,
+  ) {}
+
+  get = (nodeId: number) => this.open.get(nodeId);
+  ids = () => [...this.open.keys()];
+
+  load(nodeId: number): Promise<NodeDocument> {
+    const ready = this.open.get(nodeId);
+    if (ready) return Promise.resolve(ready);
+    let loading = this.loading.get(nodeId);
+    if (!loading) {
+      loading = readNode(this.vaultId, nodeId)
+        .then((content) => {
+          const doc = new NodeDocument(this.vaultId, nodeId, content, this.onSaved);
+          this.open.set(nodeId, doc);
+          return doc;
+        })
+        .finally(() => this.loading.delete(nodeId));
+      this.loading.set(nodeId, loading);
+    }
+    return loading;
+  }
+
+  /** Guarda todo lo pendiente. Devuelve los nodos que no se pudieron guardar. */
+  async flush(): Promise<number[]> {
+    const docs = [...this.open.values()];
+    const saved = await Promise.all(docs.map((doc) => doc.flush()));
+    return docs.filter((_, i) => !saved[i]).map(({ nodeId }) => nodeId);
+  }
+
+  /** Relee del disco lo que esté guardado, por si cambió con otro programa. */
+  async reload() {
+    await Promise.all(
+      [...this.open.values()].map(async (doc) => {
+        const content = await readNode(this.vaultId, doc.nodeId);
+        // Si se escribió algo mientras tanto, manda lo escrito.
+        if (doc.getState() === "saved") doc.load(content);
+      }),
+    );
+  }
+
+  /** Suelta los nodos que ya no están en ninguna pestaña, salvo que les falte algo por guardar. */
+  keep(nodeIds: ReadonlySet<number>) {
+    for (const [nodeId, doc] of this.open) {
+      if (!nodeIds.has(nodeId) && doc.getState() === "saved") this.open.delete(nodeId);
+    }
+  }
+
+  /** Olvida nodos eliminados, aunque tuvieran cambios. */
+  discard(nodeIds: number[]) {
+    nodeIds.forEach((nodeId) => this.open.delete(nodeId));
   }
 }

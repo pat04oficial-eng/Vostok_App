@@ -3,103 +3,299 @@
 //! El mismo analizador decide qué es un enlace al indexar, al renombrar y al mostrar,
 //! así que un `[[texto]]` dentro de código o de una fórmula nunca cuenta como enlace.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{
+    CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html,
+};
+use serde::Serialize;
 
-use crate::files;
+use crate::{files, links::Link, tags};
 
 const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
     .union(Options::ENABLE_TASKLISTS)
     .union(Options::ENABLE_FOOTNOTES)
     .union(Options::ENABLE_MATH)
-    .union(Options::ENABLE_WIKILINKS)
-    .union(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    .union(Options::ENABLE_WIKILINKS);
 
-/// A qué apunta un `[[enlace]]`.
+/// A qué apunta un enlace.
 pub enum Target {
-    Node,
+    Node(i64),
     /// Archivo de la bóveda, con su ruta relativa a ella.
     File(String),
     Missing,
 }
 
-/// Forma con la que se comparan los nombres de nodo: sin distinguir mayúsculas.
-pub fn key(name: &str) -> String {
-    name.to_lowercase()
+/// Destino de un enlace como aparece en el texto, sin la sección.
+pub enum Written<'a> {
+    /// `[[destino]]` o `![[destino]]`
+    Wiki(&'a str),
+    /// `[texto](destino)` o `![texto](destino)`
+    File(&'a str),
 }
 
-/// Nombre del nodo en `carpeta/Nodo#Sección`. `None` si solo apunta a una sección.
-fn node_name(dest: &str) -> Option<&str> {
-    let path = dest.split('#').next().unwrap_or_default();
-    let name = path.rsplit('/').next().unwrap_or_default().trim();
-    let name = name.strip_suffix(".md").unwrap_or(name);
-    (!name.is_empty()).then_some(name)
+/// Las propiedades del principio de la nota, entre dos líneas `---`, y dónde empieza el resto.
+/// Más abajo, `---` es una línea de separación como en cualquier Markdown.
+fn split(text: &str) -> (&str, usize) {
+    let start = text.len() - text.trim_start_matches('\u{feff}').len();
+    let mut lines = text[start..].split_inclusive('\n');
+    let Some(first) = lines.next().filter(|line| line.trim_end() == "---") else {
+        return ("", start);
+    };
+    let open = start + first.len();
+    let mut at = open;
+    for line in lines {
+        if line.trim_end() == "---" {
+            return (&text[open..at], at + line.len());
+        }
+        at += line.len();
+    }
+    ("", start)
 }
 
-/// Claves de todos los nodos enlazados desde un texto, sin repetir.
-pub fn links(text: &str) -> BTreeSet<String> {
-    Parser::new_ext(text, OPTIONS)
-        .filter_map(|event| match event {
-            Event::Start(
-                Tag::Link {
-                    link_type: LinkType::WikiLink { .. },
-                    dest_url,
-                    ..
-                }
-                | Tag::Image {
-                    link_type: LinkType::WikiLink { .. },
-                    dest_url,
-                    ..
-                },
-            ) => node_name(&dest_url).map(key),
-            _ => None,
+/// Lee una nota sin sus propiedades.
+fn parse(text: &str) -> impl Iterator<Item = Event<'_>> {
+    let body = &text[split(text).1..];
+    let events = Parser::new_ext(body, OPTIONS).into_offset_iter();
+    TextMergeStream::new(events.flat_map(|(event, range)| {
+        match event {
+            // `\#` no empieza una etiqueta: se separa del texto que sigue.
+            Event::Text(CowStr::Borrowed(text))
+                if text.starts_with('#') && body[..range.start].ends_with('\\') =>
+            {
+                let hash = Event::InlineHtml(CowStr::Borrowed("#"));
+                [Some(hash), Some(Event::Text(text[1..].into()))]
+            }
+            event => [Some(event), None],
+        }
+        .into_iter()
+        .flatten()
+    }))
+}
+
+/// Lo que una nota tiene que interesa a las demás. Sin repetir.
+pub struct Mentions {
+    /// Enlaces a nodos o archivos.
+    pub links: BTreeSet<Link>,
+    /// Etiquetas, con su clave.
+    pub tags: BTreeMap<String, String>,
+}
+
+/// Enlaces y etiquetas de una nota situada en `folder`.
+pub fn mentions(text: &str, folder: &str) -> Mentions {
+    let (properties, _) = split(text);
+    let mut links = BTreeSet::new();
+    let mut found = tags::unique(tags::in_properties(properties));
+    let mut literal = Literal::default();
+    for event in parse(text) {
+        if !literal.follow(&event)
+            && let Event::Text(text) = &event
+        {
+            for (key, tag) in tags::unique(tags::find(text).into_iter().map(|(_, tag)| tag)) {
+                found.entry(key).or_insert(tag);
+            }
+        }
+        links.extend(link(event, folder));
+    }
+    Mentions { links, tags: found }
+}
+
+/// El destino de un enlace escrito en una nota situada en `folder`.
+fn link(event: Event<'_>, folder: &str) -> Option<Link> {
+    let (link_type, dest) = destination(event)?;
+    match link_type {
+        LinkType::WikiLink { .. } => Link::wiki(&dest),
+        _ => Link::file(&files::resolve(folder, &dest)?),
+    }
+}
+
+/// Cada enlace con su posición, en orden y aunque se repitan.
+pub fn written_links(text: &str, folder: &str) -> Vec<(Range<usize>, Link)> {
+    let (_, body) = split(text);
+    let mut links: Vec<_> = Parser::new_ext(&text[body..], OPTIONS)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            Some((body + range.start..body + range.end, link(event, folder)?))
         })
-        .collect()
+        .collect();
+    links.sort_by_key(|(range, _)| range.start);
+    links
 }
 
-/// Cambia los enlaces a `old_key` por `new_name`, conservando alias y secciones.
-/// Devuelve `None` si no hay nada que cambiar.
-pub fn rename_links(text: &str, old_key: &str, new_name: &str) -> Option<String> {
-    let mut result = String::with_capacity(text.len());
-    let mut copied = 0;
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Heading {
+    /// De 1 a 6.
+    level: u8,
+    text: String,
+    /// Línea del texto, desde 1.
+    line: usize,
+}
 
-    for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
-        let Event::Start(
+/// Títulos de una nota, en el mismo orden en que los muestra `render`.
+pub fn outline(text: &str) -> Vec<Heading> {
+    let (_, body) = split(text);
+    let mut headings: Vec<Heading> = Vec::new();
+    let mut inside = false;
+    let (mut line, mut counted) = (1, 0);
+    for (event, range) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                let start = body + range.start;
+                line += text[counted..start].matches('\n').count();
+                counted = start;
+                inside = true;
+                headings.push(Heading {
+                    level: level as u8,
+                    text: String::new(),
+                    line,
+                });
+            }
+            Event::End(TagEnd::Heading(_)) => inside = false,
+            Event::Text(part) | Event::Code(part) | Event::InlineMath(part) if inside => {
+                headings.last_mut().unwrap().text.push_str(&part);
+            }
+            Event::SoftBreak | Event::HardBreak if inside => {
+                headings.last_mut().unwrap().text.push(' ');
+            }
+            _ => {}
+        }
+    }
+    headings
+}
+
+/// Sigue si se está dentro de código o de un enlace, donde `#algo` no es una etiqueta.
+#[derive(Default)]
+struct Literal(usize);
+
+impl Literal {
+    fn follow(&mut self, event: &Event<'_>) -> bool {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => self.0 += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => self.0 -= 1,
+            _ => {}
+        }
+        self.0 > 0
+    }
+}
+
+fn destination(event: Event<'_>) -> Option<(LinkType, CowStr<'_>)> {
+    match event {
+        Event::Start(
             Tag::Link {
-                link_type: LinkType::WikiLink { .. },
+                link_type,
                 dest_url,
                 ..
             }
             | Tag::Image {
-                link_type: LinkType::WikiLink { .. },
+                link_type,
                 dest_url,
                 ..
             },
-        ) = event
-        else {
-            continue;
-        };
-        if node_name(&dest_url).map(key).as_deref() != Some(old_key) {
-            continue;
-        }
-        let Some(open) = text[range.clone()].find("[[") else {
-            continue;
-        };
-        let start = range.start + open + 2;
-        let end = start + text[start..].find(['|', '#', ']']).unwrap_or(0);
-        // Conserva la carpeta si el enlace la incluye.
-        let start = text[start..end].rfind('/').map_or(start, |i| start + i + 1);
+        ) => Some((link_type, dest_url)),
+        _ => None,
+    }
+}
 
-        result.push_str(&text[copied..start]);
-        result.push_str(new_name);
-        copied = end;
+pub struct Rewrite {
+    /// `None` si no hubo nada que cambiar.
+    pub text: Option<String>,
+    /// `false` si algún enlace está escrito de una forma que no se sabe cambiar.
+    pub complete: bool,
+}
+
+/// Cambia el destino de los enlaces para los que `change` devuelve otro. El resto del texto,
+/// incluidos alias y secciones, queda igual.
+pub fn rewrite(text: &str, change: impl Fn(Written<'_>) -> Option<String>) -> Rewrite {
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut complete = true;
+
+    let (_, body) = split(text);
+    for (event, range) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
+        let Some((link_type, dest)) = destination(event) else {
+            continue;
+        };
+        let range = body + range.start..body + range.end;
+        let source = &text[range.clone()];
+        let (found, new) = match link_type {
+            LinkType::WikiLink { .. } => {
+                let found = wiki_destination(source);
+                let written = found.clone().map_or("", |found| &source[found]);
+                (found, change(Written::Wiki(written)))
+            }
+            _ => (
+                inline_destination(source, &dest),
+                change(Written::File(&dest)),
+            ),
+        };
+        match (found, new) {
+            (Some(found), Some(new)) => {
+                edits.push((range.start + found.start..range.start + found.end, new));
+            }
+            (None, Some(_)) => complete = false,
+            (_, None) => {}
+        }
     }
 
-    (copied > 0).then(|| {
-        result.push_str(&text[copied..]);
-        result
+    // Una imagen dentro de un enlace se lee después que él, pero está escrita antes.
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut result = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (range, new) in &edits {
+        result.push_str(&text[copied..range.start]);
+        result.push_str(new);
+        copied = range.end;
+    }
+    result.push_str(&text[copied..]);
+    Rewrite {
+        text: (!edits.is_empty()).then_some(result),
+        complete,
+    }
+}
+
+/// Posición de `destino` en `[[destino#sección|alias]]`.
+fn wiki_destination(source: &str) -> Option<Range<usize>> {
+    let start = source.find("[[")? + 2;
+    let end = start + source[start..].find(['|', '#', ']'])?;
+    let end = start + source[start..end].trim_end_matches('\\').len();
+    Some(start..end)
+}
+
+/// Posición de `destino` en `[texto](destino#sección "título")`.
+fn inline_destination(source: &str, dest: &str) -> Option<Range<usize>> {
+    // El texto del enlace puede contener otros: vale el que coincide con el destino leído.
+    source.rmatch_indices("](").find_map(|(at, _)| {
+        let rest = &source[at + 2..];
+        let start = at + 2 + (rest.len() - rest.trim_start().len());
+        let (start, ends): (_, &[char]) = match source[start..].strip_prefix('<') {
+            Some(_) => (start + 1, &['>']),
+            None => (start, &[' ', '\t', '\n', ')']),
+        };
+        let mut depth = 0;
+        let mut escaped = false;
+        let mut plain = String::new();
+        for (i, c) in source[start..].char_indices() {
+            if escaped && !c.is_ascii_punctuation() {
+                plain.push('\\');
+            }
+            if c == '\\' && !escaped {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ends.contains(&c) && (c != ')' || depth == 0) {
+                let section = source[start..start + i].find(['#', '?']);
+                return (plain == dest).then(|| start..start + section.unwrap_or(i));
+            }
+            if !escaped {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+            }
+            plain.push(c);
+            escaped = false;
+        }
+        None
     })
 }
 
@@ -107,17 +303,25 @@ pub fn rename_links(text: &str, old_key: &str, new_name: &str) -> Option<String>
 /// solo se aceptan enlaces web, de correo o a archivos de la propia bóveda.
 ///
 /// La interfaz completa lo que depende de ella usando estos atributos:
-/// `data-node` (abrir nodo), `data-url` (abrir web) y `data-file` (abrir o mostrar archivo).
-pub fn render(
-    text: &str,
-    resolve: impl Fn(&str) -> Target,
-    file: impl Fn(&str) -> Option<String>,
-) -> String {
-    let mut parser = Parser::new_ext(text.trim_start_matches('\u{feff}'), OPTIONS);
+/// `data-node` (abrir nodo), `data-new` (crear nodo), `data-url` (abrir web), `data-file`
+/// (abrir o mostrar archivo) y `data-tag` (buscar etiqueta). Las casillas salen en el mismo orden
+/// que cuenta `toggle_task`. `resolve` busca el destino de cada enlace a la bóveda.
+pub fn render(text: &str, resolve: impl Fn(Written<'_>) -> Target) -> String {
+    let mut parser = parse(text);
+    let mut literal = Literal::default();
     let mut closing = Vec::new();
     let mut events = Vec::new();
 
     while let Some(event) = parser.next() {
+        // Las imágenes se leen enteras más abajo, así que no cuentan.
+        let is_image = matches!(event, Event::Start(Tag::Image { .. }));
+        if !is_image
+            && !literal.follow(&event)
+            && let Event::Text(text) = &event
+        {
+            push_text(&mut events, text);
+            continue;
+        }
         events.push(match event {
             Event::Start(Tag::Link {
                 link_type,
@@ -128,9 +332,10 @@ pub fn render(
                     LinkType::WikiLink { .. } => wiki_link(&dest_url, &resolve),
                     LinkType::Email => url_link(&format!("mailto:{dest_url}")),
                     _ if is_web(&dest_url) => url_link(&dest_url),
-                    _ => match file(&dest_url) {
-                        Some(path) => file_link(&path),
-                        None => ("<span>".into(), "</span>"),
+                    _ => match resolve(Written::File(&dest_url)) {
+                        Target::Node(id) => node_link(id),
+                        Target::File(path) => file_link(&path),
+                        Target::Missing => ("<span>".into(), "</span>"),
                     },
                 };
                 closing.push(close);
@@ -144,7 +349,8 @@ pub fn render(
             }) => {
                 let alt = escape(&plain_text_until_image_end(&mut parser));
                 raw(match link_type {
-                    LinkType::WikiLink { .. } => match resolve(wiki_name(&dest_url)) {
+                    LinkType::WikiLink { .. } => match resolve(Written::Wiki(wiki_name(&dest_url)))
+                    {
                         Target::File(path) => embed(&path, &alt),
                         _ => {
                             let (open, close) = wiki_link(&dest_url, &resolve);
@@ -155,9 +361,9 @@ pub fn render(
                         r#"<img src="{}" alt="{alt}" loading="lazy" referrerpolicy="no-referrer">"#,
                         escape(&dest_url)
                     ),
-                    _ => match file(&dest_url) {
-                        Some(path) => embed(&path, &alt),
-                        None => alt,
+                    _ => match resolve(Written::File(&dest_url)) {
+                        Target::File(path) => embed(&path, &alt),
+                        _ => alt,
                     },
                 })
             }
@@ -173,6 +379,10 @@ pub fn render(
             }
             // Como en Obsidian, un salto de línea en el texto es un salto de línea al leer.
             Event::SoftBreak => Event::HardBreak,
+            Event::TaskListMarker(done) => {
+                let checked = if done { " checked" } else { "" };
+                raw(format!(r#"<input type="checkbox"{checked}> "#))
+            }
             other => other,
         });
     }
@@ -182,28 +392,105 @@ pub fn render(
     output
 }
 
+/// Cambia la casilla número `index`, contando desde 0. El resto del texto queda igual.
+pub fn toggle_task(text: &str, index: usize) -> Option<String> {
+    let (_, body) = split(text);
+    let (done, start) = Parser::new_ext(&text[body..], OPTIONS)
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::TaskListMarker(done) => Some((done, body + range.start)),
+            _ => None,
+        })
+        .nth(index)?;
+    let mark = start + text[start..].find('[')? + 1;
+    let end = mark + text[mark..].find(']')?;
+    Some([&text[..mark], if done { " " } else { "x" }, &text[end..]].concat())
+}
+
+/// Añade un texto con sus etiquetas y direcciones web convertidas en enlaces.
+fn push_text(events: &mut Vec<Event<'_>>, text: &str) {
+    let mut links: Vec<(Range<usize>, String)> = tags::find(text)
+        .into_iter()
+        .map(|(range, tag)| {
+            let open = format!(r##"<a href="#" class="tag" data-tag="{tag}">"##);
+            (range, open)
+        })
+        .chain(find_urls(text).map(|range| (range.clone(), url_link(&text[range]).0)))
+        .collect();
+    links.sort_by_key(|(range, _)| range.start);
+
+    let mut copied = 0;
+    for (range, open) in links {
+        // Lo que parece una etiqueta dentro de una dirección es parte de ella.
+        if range.start < copied {
+            continue;
+        }
+        events.push(Event::Text(text[copied..range.start].to_owned().into()));
+        events.push(raw(open));
+        events.push(Event::Text(text[range.clone()].to_owned().into()));
+        events.push(raw("</a>".into()));
+        copied = range.end;
+    }
+    events.push(Event::Text(text[copied..].to_owned().into()));
+}
+
+/// Direcciones web escritas tal cual, sin la puntuación con la que acaba la frase.
+fn find_urls(text: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut end = 0;
+    text.match_indices("http").filter_map(move |(start, _)| {
+        let rest = &text[start..];
+        let scheme = ["https://", "http://"]
+            .into_iter()
+            .find(|scheme| rest.starts_with(scheme))?;
+        if start < end || text[..start].ends_with(|c: char| c.is_alphanumeric()) {
+            return None;
+        }
+        let length = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+            .unwrap_or(rest.len());
+        let mut url = &rest[..length];
+        while let Some(shorter) = url.strip_suffix(['.', ',', ';', ':', '!', '?', '\'', ')', ']']) {
+            // Un paréntesis que se abrió dentro es parte de la dirección.
+            if url.ends_with(')') && url.matches('(').count() >= url.matches(')').count() {
+                break;
+            }
+            url = shorter;
+        }
+        end = start + url.len();
+        (url.len() > scheme.len()).then_some(start..end)
+    })
+}
+
 fn raw(html: String) -> Event<'static> {
     Event::InlineHtml(html.into())
 }
 
 fn wiki_name(dest: &str) -> &str {
-    dest.split('#').next().unwrap_or_default().trim()
+    let path = dest.split('#').next().unwrap_or_default().trim();
+    path.trim_end_matches('\\')
 }
 
-fn wiki_link(dest: &str, resolve: &impl Fn(&str) -> Target) -> (String, &'static str) {
-    let Some(name) = node_name(dest) else {
+fn wiki_link(dest: &str, resolve: &impl Fn(Written<'_>) -> Target) -> (String, &'static str) {
+    let name = wiki_name(dest);
+    if name.is_empty() {
         return ("<span>".into(), "</span>");
-    };
-    let class = match resolve(wiki_name(dest)) {
-        Target::Node => "node-link",
-        Target::File(path) => return file_link(&path),
-        Target::Missing => "node-link missing",
-    };
-    (
-        format!(
-            r##"<a href="#" class="{class}" data-node="{}">"##,
-            escape(name)
+    }
+    match resolve(Written::Wiki(name)) {
+        Target::Node(id) => node_link(id),
+        Target::File(path) => file_link(&path),
+        Target::Missing => (
+            format!(
+                r##"<a href="#" class="node-link missing" data-new="{}">"##,
+                escape(name)
+            ),
+            "</a>",
         ),
+    }
+}
+
+fn node_link(id: i64) -> (String, &'static str) {
+    (
+        format!(r##"<a href="#" class="node-link" data-node="{id}">"##),
         "</a>",
     )
 }
@@ -289,48 +576,198 @@ mod tests {
     use super::*;
 
     fn html(text: &str) -> String {
-        render(
-            text,
-            |name| match name {
-                "Idea" => Target::Node,
-                "foto.png" => Target::File("adjuntos/foto.png".into()),
-                _ => Target::Missing,
-            },
-            |dest| files::resolve("", dest),
-        )
+        render(text, |link| match link {
+            Written::Wiki("Idea") | Written::File("sub/Idea.md") => Target::Node(7),
+            Written::Wiki("foto.png") => Target::File("adjuntos/foto.png".into()),
+            Written::Wiki(_) => Target::Missing,
+            Written::File(dest) => files::resolve("", dest).map_or(Target::Missing, Target::File),
+        })
+    }
+
+    fn names(text: &str) -> Vec<String> {
+        mentions(text, "sub")
+            .links
+            .into_iter()
+            .map(|link| match link.folder.as_str() {
+                "" => link.name,
+                folder => format!("{folder}/{}", link.name),
+            })
+            .collect()
     }
 
     #[test]
-    fn finds_wikilinks() {
-        let text = "[[Idea]] y [[idea|otra vez]], [[Plan#Fase 1]], ![[Boceto]], [[sub/Nota.md]], [[#local]]";
-        let expected = ["boceto", "idea", "nota", "plan"].map(String::from);
-        assert_eq!(links(text), BTreeSet::from(expected));
+    fn finds_links() {
+        let text = "[[Idea]] y [[idea|otra vez]], [[Plan#Fase 1]], ![[Boceto]], [[otra/Nota.md]], \
+                    [[#local]], [a](Hoja%20uno.md), ![b](../adjuntos/f.png), [c](https://x.com)";
+        let expected = [
+            "boceto",
+            "idea",
+            "plan",
+            "adjuntos/f.png",
+            "sub/hoja uno",
+            "otra/nota",
+        ];
+        let mut found = names(text);
+        found.sort_by_key(|name| expected.iter().position(|e| e == name));
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn finds_tags() {
+        let tags = |text: &str| -> Vec<String> { mentions(text, "").tags.into_values().collect() };
+        assert_eq!(
+            tags(
+                "# Título #uno\n\n#dos_tres (#Árbol), **#a/b-c/**. a#no `#no` #2024 ## https://x.com/#no [#no](x) [[x#no]] \\#no #árbol\n\n```\n#no\n```\n\n- #fin"
+            ),
+            ["a/b-c", "dos_tres", "fin", "uno", "Árbol"]
+        );
+        for text in [
+            "---\ntags: [uno, \"dos/tres\"]\n---\n",
+            "---\ntítulo: x\nTags: uno, #dos/tres\notra: no\n---\n",
+            "---\ntags:\n  - uno\n  - 'dos/tres'\n  - 2024\nlista:\n  - no\n---\n",
+            "\u{feff}---\r\ntags:\r\n- uno\r\n- dos/tres\r\n---\r\n",
+        ] {
+            assert_eq!(tags(text), ["dos/tres", "uno"], "{text}");
+        }
+        assert_eq!(tags("texto\n\n---\ntags: [no]\n---\n"), [""; 0]);
+        assert_eq!(
+            html("Es #a/b_c, `#no` \\#no"),
+            "<p>Es <a href=\"#\" class=\"tag\" data-tag=\"a/b_c\">#a/b_c</a>, <code>#no</code> #no</p>\n"
+        );
+    }
+
+    #[test]
+    fn toggles_tasks() {
+        let text =
+            "---\na: 1\n---\n- [ ] uno\n  - [x] dos\n\n```\n- [ ] no\n```\n\n1. [X] tres [ ]";
+        let toggled = |index| toggle_task(text, index).unwrap();
+        assert_eq!(toggled(0), text.replace("[ ] uno", "[x] uno"));
+        assert_eq!(toggled(1), text.replace("[x] dos", "[ ] dos"));
+        assert_eq!(toggled(2), text.replace("[X] tres", "[ ] tres"));
+        assert!(toggle_task(text, 3).is_none());
+        let page = html(text);
+        assert_eq!(page.matches(r#"<input type="checkbox""#).count(), 3);
+        assert_eq!(
+            page.matches(r#"<input type="checkbox" checked>"#).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn links_plain_urls() {
+        let page = html(
+            "Ver https://x.com/a_(b)?q=1#c. (http://y.com/#no), xhttp://no.com https:// `https://no.com` [https://z.com](https://w.com)",
+        );
+        let urls: Vec<&str> = page
+            .split("data-url=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://x.com/a_(b)?q=1#c",
+                "http://y.com/#no",
+                "https://w.com"
+            ]
+        );
+        assert!(!page.contains("data-tag"), "{page}");
+        assert!(page.contains("c</a>. ("), "{page}");
+    }
+
+    #[test]
+    fn lists_headings() {
+        let text = "---\na: 1\n---\n# Uno `dos` #tres\n\ntexto\n\n```\n# no\n```\n\n\
+                    Con **[[Enlace|alias]]** $x$\n---\n\n> ### Citado\n\n#\n";
+        let found: Vec<_> = outline(text)
+            .into_iter()
+            .map(|h| (h.level, h.text, h.line))
+            .collect();
+        let expected = [
+            (1, "Uno dos #tres", 4),
+            (2, "Con alias x", 12),
+            (3, "Citado", 15),
+            (1, "", 17),
+        ];
+        assert_eq!(found, expected.map(|(l, t, n)| (l, t.to_owned(), n)));
+        let page = html(text);
+        let shown = (1..=6).map(|level| page.matches(&format!("<h{level}")).count());
+        assert_eq!(shown.sum::<usize>(), 4, "{page}");
+    }
+
+    #[test]
+    fn only_the_first_lines_are_properties() {
+        let text = "---\na: [[No]]\n---\nUno\n\n---\nDos [[Idea]]\n\n---\nTres";
+        assert_eq!(names(text), ["idea"]);
+        let page = html(text);
+        assert!(
+            !page.contains("No") && page.contains("Uno") && page.contains("Dos"),
+            "{page}"
+        );
+        assert!(page.contains("<hr"), "{page}");
+        let change = |_: Written<'_>| Some("Otra".to_owned());
+        assert_eq!(
+            rewrite(text, change).text.unwrap(),
+            text.replace("[[Idea]]", "[[Otra]]")
+        );
+        // Sin cerrar, no son propiedades.
+        assert!(html("---\na: b").contains("a: b"));
     }
 
     #[test]
     fn ignores_links_inside_code_and_math() {
         let text = "`[[No]]`\n\n```\n[[Tampoco]]\n```\n\n$[[x]]$\n\n[[Sí]]";
-        assert_eq!(links(text), BTreeSet::from(["sí".to_string()]));
+        assert_eq!(names(text), ["sí"]);
     }
 
     #[test]
-    fn renames_links_keeping_alias_section_and_code() {
-        let text =
-            "Ver [[Idea]], [[idea|alias]], [[sub/Idea#Parte]], ![[Idea]] y `[[Idea]]`. [[Ideas]]";
+    fn rewrites_only_the_destination() {
+        let text = "[[Idea]], [[idea|alias]], [[sub/Idea#Parte]], ![[Idea]], `[[Idea]]`, [[Ideas]], \
+                    [Idea](Idea.md), [x [y]](<Idea.md> \"Idea.md\"), [![m](m.png)](Idea.md#Parte), [[Ñ]]\n\n\
+                    | a |\n|---|\n| [[Idea\\|alias]] |";
+        let change = |link: Written<'_>| match link {
+            Written::Wiki(path) if Link::wiki(path)?.name == "idea" => Some("N".to_owned()),
+            Written::File(path) if path.starts_with("Idea.md") => Some("N.md".into()),
+            Written::File("m.png") => Some("n.png".into()),
+            _ => None,
+        };
+        let done = rewrite(text, change);
+        assert!(done.complete);
         assert_eq!(
-            rename_links(text, "idea", "Gran idea").unwrap(),
-            "Ver [[Gran idea]], [[Gran idea|alias]], [[sub/Gran idea#Parte]], ![[Gran idea]] y `[[Idea]]`. [[Ideas]]"
+            done.text.unwrap(),
+            "[[N]], [[N|alias]], [[N#Parte]], ![[N]], `[[Idea]]`, [[Ideas]], \
+             [Idea](N.md), [x [y]](<N.md> \"Idea.md\"), [![m](n.png)](N.md#Parte), [[Ñ]]\n\n\
+             | a |\n|---|\n| [[N\\|alias]] |"
         );
-        assert_eq!(rename_links(text, "nada", "x"), None);
+        assert!(rewrite(text, |_| None).text.is_none());
+
+        let reference = rewrite("[a][1]\n\n[1]: Idea.md", change);
+        assert!(reference.text.is_none() && !reference.complete);
+    }
+
+    #[test]
+    fn rewrites_destinations_with_parentheses_and_escapes() {
+        for (text, expected) in [
+            ("[a](b(1).md)", "[a](N)"),
+            (r"[a](b\(1.md)", "[a](N)"),
+            ("[a]( b%20c.md )", "[a]( N )"),
+            ("[a](b.md) [c](d.md)", "[a](N) [c](N)"),
+        ] {
+            let done = rewrite(text, |_| Some("N".into()));
+            assert_eq!(done.text.as_deref(), Some(expected), "{text}");
+        }
     }
 
     #[test]
     fn renders_node_links() {
-        let out = html("[[Idea]] [[Nueva|por crear]]");
-        assert!(out.contains(r##"<a href="#" class="node-link" data-node="Idea">Idea</a>"##));
-        assert!(out.contains(
-            r##"<a href="#" class="node-link missing" data-node="Nueva">por crear</a>"##
-        ));
+        let out = html("[[Idea]] [[a/Nueva#x|por crear]] [texto](sub/Idea.md)");
+        for expected in [
+            r##"<a href="#" class="node-link" data-node="7">Idea</a>"##,
+            r##"<a href="#" class="node-link missing" data-new="a/Nueva">por crear</a>"##,
+            r##"<a href="#" class="node-link" data-node="7">texto</a>"##,
+        ] {
+            assert!(out.contains(expected), "{expected}: {out}");
+        }
     }
 
     #[test]

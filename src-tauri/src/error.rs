@@ -12,6 +12,8 @@ pub enum AppError {
     VaultExists,
     NodeExists,
     NodeNotFound,
+    FolderExists,
+    FolderNotFound,
     Files(String),
     Internal(String),
 }
@@ -24,8 +26,10 @@ impl fmt::Display for AppError {
             Self::BadCredentials => f.write_str("Usuario o contraseña incorrectos."),
             Self::NotAuthenticated => f.write_str("Inicia sesión para continuar."),
             Self::VaultExists => f.write_str("Ya tienes una bóveda en esa carpeta."),
-            Self::NodeExists => f.write_str("Ya existe un nodo con ese nombre."),
+            Self::NodeExists => f.write_str("Ya existe un nodo con ese nombre en esa carpeta."),
             Self::NodeNotFound => f.write_str("Ese nodo ya no existe."),
+            Self::FolderExists => f.write_str("Ya existe una carpeta con ese nombre."),
+            Self::FolderNotFound => f.write_str("Esa carpeta ya no existe."),
             Self::Files(detail) => {
                 write!(
                     f,

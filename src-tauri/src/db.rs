@@ -49,6 +49,62 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX links_by_target ON links (target_key);
     ",
+    // Carpetas: el mismo nombre puede repetirse en carpetas distintas. Las dos tablas son solo
+    // un índice de los archivos, así que se vacían y se rellenan al abrir la bóveda.
+    // `state` guarda en JSON cómo dejó el usuario la bóveda (carpetas abiertas…).
+    "
+    DROP TABLE links;
+    DROP TABLE nodes;
+
+    CREATE TABLE nodes (
+        id         INTEGER PRIMARY KEY,
+        vault_id   INTEGER NOT NULL REFERENCES vaults (id) ON DELETE CASCADE,
+        path       TEXT NOT NULL,
+        title      TEXT NOT NULL,
+        title_key  TEXT NOT NULL,
+        folder_key TEXT NOT NULL,
+        version    TEXT NOT NULL,
+        UNIQUE (vault_id, path)
+    ) STRICT;
+    CREATE INDEX nodes_by_title ON nodes (vault_id, title_key);
+    CREATE INDEX nodes_by_folder ON nodes (vault_id, folder_key);
+
+    CREATE TABLE links (
+        source_id  INTEGER NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+        name_key   TEXT NOT NULL,
+        folder_key TEXT NOT NULL,
+        exact      INTEGER NOT NULL,
+        PRIMARY KEY (source_id, name_key, folder_key, exact)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX links_by_name ON links (name_key);
+    CREATE INDEX links_by_folder ON links (folder_key) WHERE folder_key <> '';
+
+    ALTER TABLE vaults ADD COLUMN state TEXT NOT NULL DEFAULT '{}';
+    ",
+    // Índice de palabras para buscar dentro de las notas; `rowid` es el id del nodo. No guarda el
+    // texto, que ya está en los archivos. Vaciar `version` hace que se relean todos.
+    "
+    CREATE VIRTUAL TABLE node_text USING fts5 (
+        title, body,
+        content = '', contentless_delete = 1,
+        tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3'
+    );
+    CREATE TRIGGER nodes_deleted AFTER DELETE ON nodes BEGIN
+        DELETE FROM node_text WHERE rowid = old.id;
+    END;
+    UPDATE nodes SET version = '';
+    ",
+    // `tag_key` es la etiqueta en minúsculas; `tag`, como está escrita. Ninguna lleva `#`.
+    "
+    CREATE TABLE tags (
+        node_id INTEGER NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+        tag_key TEXT NOT NULL,
+        tag     TEXT NOT NULL,
+        PRIMARY KEY (node_id, tag_key)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX tags_by_key ON tags (tag_key);
+    UPDATE nodes SET version = '';
+    ",
 ];
 
 /// Conexión compartida a SQLite. Clonarla es barato: todas las copias usan la misma.
@@ -134,5 +190,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!((users, vaults, version), (1, 0, MIGRATIONS.len() as u32));
+    }
+
+    #[test]
+    fn adding_folders_keeps_vaults_and_rebuilds_the_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for migration in &MIGRATIONS[..3] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 3;
+             INSERT INTO users (username, username_key, password_hash) VALUES ('Ana', 'ana', 'x');
+             INSERT INTO vaults (user_id, name, path) VALUES (1, 'Notas', 'C:/Notas');
+             INSERT INTO nodes (vault_id, path, title, title_key, version)
+             VALUES (1, 'a.md', 'a', 'a', '1'), (1, 'b.md', 'b', 'b', '1');
+             INSERT INTO links (source_id, target_key) VALUES (1, 'b'), (2, 'a');",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let (vault, state, nodes, links): (String, String, u32, u32) = conn
+            .query_row(
+                "SELECT name, state, (SELECT count(*) FROM nodes), (SELECT count(*) FROM links) FROM vaults",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (vault.as_str(), state.as_str(), nodes, links),
+            ("Notas", "{}", 0, 0)
+        );
     }
 }

@@ -6,12 +6,13 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
     time::UNIX_EPOCH,
 };
 
 use percent_encoding::percent_decode_str;
 
-use crate::error::AppError;
+use crate::{error::AppError, links::key};
 
 /// Carpeta de la bóveda donde se copian las imágenes y documentos insertados.
 pub const ATTACHMENTS: &str = "adjuntos";
@@ -41,7 +42,7 @@ pub fn opens_directly(path: &str) -> bool {
     is_image(path) || has_extension(path, DOCUMENTS)
 }
 
-/// Comprueba que un nombre de nodo sirva como archivo en Windows y Mac y dentro de `[[...]]`.
+/// Comprueba que un nombre de nodo o carpeta sirva en Windows y Mac y dentro de `[[...]]`.
 pub fn validate_title(title: &str) -> Result<&str, AppError> {
     const RESERVED: &[&str] = &["con", "prn", "aux", "nul"];
     let title = title.trim();
@@ -59,7 +60,7 @@ pub fn validate_title(title: &str) -> Result<&str, AppError> {
 
     if !(1..=120).contains(&title.chars().count()) {
         return Err(AppError::InvalidInput(
-            "El nombre del nodo debe tener entre 1 y 120 caracteres.",
+            "El nombre debe tener entre 1 y 120 caracteres.",
         ));
     }
     if title
@@ -67,7 +68,7 @@ pub fn validate_title(title: &str) -> Result<&str, AppError> {
         .any(|c| c.is_control() || r#"<>:"/\|?*[]#^"#.contains(c))
     {
         return Err(AppError::InvalidInput(
-            r#"El nombre del nodo no puede contener < > : " / \ | ? * [ ] # ^"#,
+            r#"El nombre no puede contener < > : " / \ | ? * [ ] # ^"#,
         ));
     }
     if title.starts_with('.')
@@ -76,7 +77,7 @@ pub fn validate_title(title: &str) -> Result<&str, AppError> {
         || is_port
     {
         return Err(AppError::InvalidInput(
-            "Ese nombre no se puede usar para un archivo. Prueba con otro.",
+            "Ese nombre no está permitido. Prueba con otro.",
         ));
     }
     Ok(title)
@@ -101,10 +102,17 @@ pub fn current_version(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Todos los `.md` de la bóveda con su huella. Omite carpetas ocultas (`.git`,
-/// `.obsidian`…) y no sigue accesos directos.
-pub fn scan(root: &Path) -> io::Result<HashMap<String, String>> {
-    let mut found = HashMap::new();
+#[derive(Default)]
+pub struct Scan {
+    /// Todos los `.md` con su huella.
+    pub nodes: HashMap<String, String>,
+    pub folders: Vec<String>,
+}
+
+/// Recorre la bóveda. Omite carpetas ocultas (`.git`, `.obsidian`…) y no sigue accesos
+/// directos.
+pub fn scan(root: &Path) -> io::Result<Scan> {
+    let mut found = Scan::default();
     let mut pending = vec![(root.to_path_buf(), String::new())];
 
     while let Some((dir, prefix)) = pending.pop() {
@@ -127,8 +135,9 @@ pub fn scan(root: &Path) -> io::Result<HashMap<String, String>> {
             let path = format!("{prefix}{name}");
             if metadata.is_dir() {
                 pending.push((entry.path(), format!("{path}/")));
+                found.folders.push(path);
             } else if metadata.is_file() && has_extension(&name, &["md"]) {
-                found.insert(path, version(&metadata));
+                found.nodes.insert(path, version(&metadata));
             }
         }
     }
@@ -138,7 +147,9 @@ pub fn scan(root: &Path) -> io::Result<HashMap<String, String>> {
 /// Escribe en un archivo temporal y lo intercambia, para que un corte de luz o un disco
 /// lleno nunca dejen el nodo a medias.
 pub fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
-    let temporary = path.with_file_name(format!(".vostok-{}.tmp", std::process::id()));
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let number = COUNT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!(".vostok-{}-{number}.tmp", std::process::id()));
     let result = File::create(&temporary)
         .and_then(|mut file| {
             file.write_all(content)?;
@@ -187,6 +198,38 @@ pub fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
+/// Último tramo de una ruta: `sub/nodo.md` → `nodo.md`.
+pub fn name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Nombre de un nodo: `sub/nodo.md` → `nodo`.
+pub fn title(path: &str) -> &str {
+    let name = name(path);
+    name.rsplit_once('.').map_or(name, |(title, _)| title)
+}
+
+pub fn join(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+/// Lo que queda de `path` dentro de `folder`, sin distinguir mayúsculas. `None` si está fuera.
+pub fn inside<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    let mut rest = path;
+    for part in folder.split('/') {
+        let (first, others) = rest.split_once('/')?;
+        if key(first) != key(part) {
+            return None;
+        }
+        rest = others;
+    }
+    Some(rest)
+}
+
 /// Ruta dentro de la bóveda a la que apunta un enlace relativo escrito en una nota de
 /// `folder`. `None` si es absoluto, lleva protocolo o sale de la bóveda.
 pub fn resolve(folder: &str, link: &str) -> Option<String> {
@@ -216,19 +259,40 @@ pub fn locate(root: &Path, path: &str) -> Option<PathBuf> {
     (file.starts_with(&root) && file.is_file()).then_some(file)
 }
 
-/// Markdown que inserta `path` en una nota situada en `folder`.
-pub fn markdown_for(folder: &str, path: &str) -> String {
-    let depth = folder.split('/').filter(|part| !part.is_empty()).count();
-    let mut link = "../".repeat(depth);
-    for c in path.chars() {
+/// Ruta relativa de una carpeta de la bóveda, escrita como está en el disco. `None` si no
+/// existe o si queda fuera.
+pub fn folder(root: &Path, path: &str) -> Option<String> {
+    let root = dunce::canonicalize(root).ok()?;
+    let folder = dunce::canonicalize(root.join(path)).ok()?;
+    let relative = folder.strip_prefix(&root).ok()?;
+    let parts: Option<Vec<&str>> = relative.iter().map(|part| part.to_str()).collect();
+    folder.is_dir().then_some(parts?.join("/"))
+}
+
+/// Enlace relativo a `path` para escribirlo en una nota situada en `folder`.
+pub fn link_to(folder: &str, path: &str) -> String {
+    let from: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    let to: Vec<&str> = path.split('/').collect();
+    let shared = from
+        .iter()
+        .zip(&to[..to.len() - 1])
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let mut link = "../".repeat(from.len() - shared);
+    for c in to[shared..].join("/").chars() {
         if c.is_ascii_control() || " \"<>`#?%()\\{}|^[]".contains(c) {
             link.push_str(&format!("%{:02X}", c as u32));
         } else {
             link.push(c);
         }
     }
+    link
+}
 
-    let name = path.rsplit('/').next().unwrap_or(path);
+/// Markdown que inserta `path` en una nota situada en `folder`.
+pub fn markdown_for(folder: &str, path: &str) -> String {
+    let name = name(path);
     let (mark, text) = if is_image(path) {
         ("!", name.rsplit_once('.').map_or(name, |(stem, _)| stem))
     } else {
@@ -238,7 +302,7 @@ pub fn markdown_for(folder: &str, path: &str) -> String {
         .replace('\\', r"\\")
         .replace('[', r"\[")
         .replace(']', r"\]");
-    format!("{mark}[{text}]({link})")
+    format!("{mark}[{text}]({})", link_to(folder, path))
 }
 
 #[cfg(test)]
@@ -325,6 +389,28 @@ pub mod tests {
         }
         assert!(markdown_for("", "adjuntos/a.png").starts_with("![a]("));
         assert!(markdown_for("", "adjuntos/a.pdf").starts_with("[a.pdf]("));
+    }
+
+    #[test]
+    fn relative_links_take_the_shortest_way() {
+        for (folder, path, link) in [
+            ("", "a/b.md", "a/b.md"),
+            ("a", "a/b.md", "b.md"),
+            ("a/x", "a/b c.md", "../b%20c.md"),
+            ("a/x/y", "b/c.md", "../../../b/c.md"),
+            ("a", "a", "../a"),
+        ] {
+            assert_eq!(link_to(folder, path), link);
+            assert_eq!(resolve(folder, link).as_deref(), Some(path));
+        }
+    }
+
+    #[test]
+    fn knows_what_is_inside_a_folder() {
+        assert_eq!(inside("Arte/2024/Plan.md", "arte"), Some("2024/Plan.md"));
+        assert_eq!(inside("Arte/2024/Plan.md", "Arte/2024"), Some("Plan.md"));
+        assert_eq!(inside("Artesanía/Plan.md", "Arte"), None);
+        assert_eq!(inside("Arte", "Arte"), None);
     }
 
     #[test]

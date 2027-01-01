@@ -1,0 +1,4 @@
+overrides:
+  # De la 6.44.0 a la 6.44.5, al escribir sobre una selección que cruza una tabla o una fórmula
+  # dibujadas se pierde el salto de línea que las sigue. No subir sin repetir esa prueba.
+  "@codemirror/view": 6.43.15

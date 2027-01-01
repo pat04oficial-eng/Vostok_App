@@ -29,6 +29,7 @@ dunce = "1"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 trash = "5.4.2"
 percent-encoding = "2.3.2"
+unicode-normalization = "0.1"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -43,4 +44,7 @@ strip = true
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
+opt-level = 3
+# Ni SQLite: abrir una bóveda grande sería mucho más lento que en la versión final.
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3

@@ -2,7 +2,7 @@
 //! guarda su ruta y sus enlaces para listar, buscar y dibujar el mapa sin releer el disco.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     path::PathBuf,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -22,30 +22,42 @@ use crate::{
     db::Db,
     error::AppError,
     files,
-    markdown::{self, Target},
+    links::{Link, Place, key},
+    markdown::{self, Mentions, Target, Written},
     vaults,
 };
 
-/// Por encima de este tamaño un `.md` se puede abrir, pero no se buscan enlaces en él.
+/// Por encima de este tamaño un `.md` se puede abrir, pero no se busca nada en él.
 const MAX_INDEXED_BYTES: u64 = 5 * 1024 * 1024;
+/// Archivos que se leen de una vez: así una bóveda enorme no tiene que caber en memoria.
+const INDEX_BATCH: usize = 500;
 
 /// Evita que dos operaciones cambien los archivos de una bóveda a la vez.
 static FILES_LOCK: Mutex<()> = Mutex::new(());
 
-fn lock_files() -> MutexGuard<'static, ()> {
+pub fn lock_files() -> MutexGuard<'static, ()> {
     FILES_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Node {
-    id: i64,
-    title: String,
+    pub id: i64,
+    pub title: String,
     /// Ruta relativa a la bóveda, con `/`.
-    path: String,
+    pub path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Contents {
+    pub nodes: Vec<Node>,
+    /// Rutas de todas las carpetas, también las vacías.
+    pub folders: Vec<String>,
+    /// Otro programa cambió, añadió o quitó notas desde la última vez.
+    pub changed: bool,
 }
 
 impl Node {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -56,8 +68,8 @@ impl Node {
 
 #[derive(Debug, Serialize)]
 pub struct NodeContent {
-    content: String,
-    version: String,
+    pub content: String,
+    pub version: String,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -71,29 +83,22 @@ pub enum SaveResult {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RenameResult {
-    node: Node,
-    /// Nodos cuyos enlaces no se pudieron actualizar.
-    not_updated: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
 pub struct Graph {
-    nodes: Vec<Node>,
+    pub nodes: Vec<Node>,
     /// Pares `[origen, destino]`.
-    links: Vec<(i64, i64)>,
+    pub links: Vec<(i64, i64)>,
 }
 
 /// Una bóveda abierta por su dueño.
-struct Workspace {
-    db: Db,
-    vault_id: i64,
-    root: PathBuf,
+#[derive(Clone)]
+pub struct Workspace {
+    pub db: Db,
+    pub vault_id: i64,
+    pub root: PathBuf,
 }
 
 /// Ejecuta `f` en un hilo aparte tras comprobar la sesión y que la bóveda es del usuario.
-async fn in_vault<T: Send + 'static>(
+pub async fn in_vault<T: Send + 'static>(
     db: State<'_, Db>,
     session: State<'_, Session>,
     vault_id: i64,
@@ -113,7 +118,7 @@ pub async fn sync_vault(
     vault_id: i64,
     db: State<'_, Db>,
     session: State<'_, Session>,
-) -> Result<Vec<Node>, AppError> {
+) -> Result<Contents, AppError> {
     in_vault(db, session, vault_id, |vault| vault.sync()).await
 }
 
@@ -143,30 +148,17 @@ pub async fn save_node(
     .await
 }
 
-/// Sin `title` crea "Sin título", "Sin título 2"…
+/// Sin `title` crea "Sin título", "Sin título 2"… Si falta la carpeta, también la crea.
 #[tauri::command]
 pub async fn create_node(
     vault_id: i64,
+    folder: String,
     title: Option<String>,
     db: State<'_, Db>,
     session: State<'_, Session>,
 ) -> Result<Node, AppError> {
     in_vault(db, session, vault_id, move |vault| {
-        vault.create(title.as_deref())
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn rename_node(
-    vault_id: i64,
-    node_id: i64,
-    title: String,
-    db: State<'_, Db>,
-    session: State<'_, Session>,
-) -> Result<RenameResult, AppError> {
-    in_vault(db, session, vault_id, move |vault| {
-        vault.rename(node_id, &title)
+        vault.create(&folder, title.as_deref())
     })
     .await
 }
@@ -191,16 +183,6 @@ pub async fn vault_graph(
 }
 
 #[tauri::command]
-pub async fn node_backlinks(
-    vault_id: i64,
-    node_id: i64,
-    db: State<'_, Db>,
-    session: State<'_, Session>,
-) -> Result<Vec<Node>, AppError> {
-    in_vault(db, session, vault_id, move |vault| vault.backlinks(node_id)).await
-}
-
-#[tauri::command]
 pub async fn render_node(
     vault_id: i64,
     node_id: i64,
@@ -210,6 +192,39 @@ pub async fn render_node(
 ) -> Result<String, AppError> {
     in_vault(db, session, vault_id, move |vault| {
         vault.render(node_id, &content)
+    })
+    .await
+}
+
+/// Varios trozos sueltos de un nodo, cada uno por su lado: lo que el editor muestra con formato.
+#[tauri::command]
+pub async fn render_parts(
+    vault_id: i64,
+    node_id: i64,
+    parts: Vec<String>,
+    db: State<'_, Db>,
+    session: State<'_, Session>,
+) -> Result<Vec<String>, AppError> {
+    in_vault(db, session, vault_id, move |vault| {
+        parts
+            .iter()
+            .map(|part| vault.render(node_id, part))
+            .collect()
+    })
+    .await
+}
+
+/// Marca o desmarca la casilla número `index` de un texto. `None` si no la tiene.
+#[tauri::command]
+pub async fn toggle_task(
+    vault_id: i64,
+    content: String,
+    index: usize,
+    db: State<'_, Db>,
+    session: State<'_, Session>,
+) -> Result<Option<String>, AppError> {
+    in_vault(db, session, vault_id, move |_| {
+        Ok(markdown::toggle_task(&content, index))
     })
     .await
 }
@@ -303,9 +318,29 @@ pub async fn open_attachment(
 
 impl Workspace {
     /// Pone la base de datos al día con la carpeta: añade, actualiza y quita nodos.
-    fn sync(&self) -> Result<Vec<Node>, AppError> {
-        let files_guard = lock_files();
-        let on_disk = files::scan(&self.root)?;
+    pub fn sync(&self) -> Result<Contents, AppError> {
+        let (folders, changed) = self.update_index(&lock_files())?;
+        let nodes = self.db.with(|conn| {
+            conn.prepare("SELECT id, title, path FROM nodes WHERE vault_id = ?1")?
+                .query_map([self.vault_id], Node::from_row)?
+                .collect::<rusqlite::Result<_>>()
+        })?;
+        Ok(Contents {
+            nodes,
+            folders,
+            changed,
+        })
+    }
+
+    /// Devuelve las carpetas que hay en la bóveda y si hubo que cambiar algo.
+    pub fn update_index(
+        &self,
+        _files: &MutexGuard<'_, ()>,
+    ) -> Result<(Vec<String>, bool), AppError> {
+        let files::Scan {
+            nodes: on_disk,
+            folders,
+        } = files::scan(&self.root)?;
         let known: HashMap<String, String> = self.db.with(|conn| {
             conn.prepare("SELECT path, version FROM nodes WHERE vault_id = ?1")?
                 .query_map([self.vault_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -320,68 +355,53 @@ impl Workspace {
             .iter()
             .filter(|(path, version)| known.get(*path) != Some(*version))
             .collect();
-        let changed = self.read_links(&changed);
 
-        if !removed.is_empty() || !changed.is_empty() {
+        let any = !removed.is_empty() || !changed.is_empty();
+        if !removed.is_empty() {
             self.db.with(|conn| {
                 let tx = conn.unchecked_transaction()?;
                 for path in removed {
                     tx.prepare_cached("DELETE FROM nodes WHERE vault_id = ?1 AND path = ?2")?
                         .execute(params![self.vault_id, path])?;
                 }
-                for (path, version, links) in changed {
-                    index(&tx, self.vault_id, path, version, links)?;
-                }
                 tx.commit()
             })?;
         }
-        drop(files_guard);
-
-        Ok(self.db.with(|conn| {
-            conn.prepare("SELECT id, title, path FROM nodes WHERE vault_id = ?1")?
-                .query_map([self.vault_id], Node::from_row)?
-                .collect()
-        })?)
+        for batch in changed.chunks(INDEX_BATCH) {
+            self.store(&in_parallel(batch, |(path, version)| {
+                Indexed::new(path, version, self.text_to_index(path))
+            }))?;
+        }
+        Ok((folders, any))
     }
 
-    /// Lee los archivos en varios hilos: en Windows la primera lectura de cada archivo nuevo
-    /// tarda unos 5 ms (el antivirus, probablemente) y en una bóveda grande se acumula.
-    fn read_links<'a>(
-        &self,
-        files: &[(&'a String, &'a String)],
-    ) -> Vec<(&'a String, &'a String, Vec<String>)> {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = files
-                .chunks(files.len().div_ceil(threads).max(1))
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|&(path, version)| (path, version, self.links_in(path)))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|worker| worker.join().expect("no se pudo leer la bóveda"))
-                .collect()
-        })
-    }
-
-    /// Enlaces de un archivo. Si no se puede leer, se trata como si no tuviera.
-    fn links_in(&self, path: &str) -> Vec<String> {
-        let path = self.root.join(path);
-        match fs::metadata(&path) {
-            Ok(metadata) if metadata.len() <= MAX_INDEXED_BYTES => fs::read(&path)
-                .map(|bytes| links_of(&String::from_utf8_lossy(&bytes)))
+    /// Texto de un archivo para buscar en él. Vacío si es enorme o no se puede leer.
+    pub fn text_to_index(&self, path: &str) -> String {
+        let file = self.root.join(path);
+        match fs::metadata(&file) {
+            Ok(metadata) if metadata.len() <= MAX_INDEXED_BYTES => fs::read(&file)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default(),
-            _ => Vec::new(),
+            _ => String::new(),
         }
     }
 
-    fn node(&self, id: i64) -> Result<Node, AppError> {
+    /// Guarda en la base de datos lo leído de varios archivos.
+    pub fn store(&self, files: &[Indexed]) -> Result<(), AppError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        self.db.with(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            for file in files {
+                index(&tx, self.vault_id, file)?;
+            }
+            tx.commit()
+        })?;
+        Ok(())
+    }
+
+    pub fn node(&self, id: i64) -> Result<Node, AppError> {
         self.db
             .with(|conn| {
                 conn.query_row(
@@ -394,8 +414,12 @@ impl Workspace {
             .ok_or(AppError::NodeNotFound)
     }
 
-    fn read(&self, id: i64) -> Result<NodeContent, AppError> {
-        let path = self.root.join(self.node(id)?.path);
+    pub fn read(&self, id: i64) -> Result<NodeContent, AppError> {
+        self.read_file(&self.node(id)?.path)
+    }
+
+    pub fn read_file(&self, path: &str) -> Result<NodeContent, AppError> {
+        let path = self.root.join(path);
         // La versión se toma antes de leer: si cambia en medio, se detectará al guardar.
         let version = files::current_version(&path)?.ok_or(AppError::NodeNotFound)?;
         let content = String::from_utf8(fs::read(&path)?).map_err(|_| {
@@ -404,7 +428,12 @@ impl Workspace {
         Ok(NodeContent { content, version })
     }
 
-    fn save(&self, id: i64, content: &str, expected: Option<&str>) -> Result<SaveResult, AppError> {
+    pub fn save(
+        &self,
+        id: i64,
+        content: &str,
+        expected: Option<&str>,
+    ) -> Result<SaveResult, AppError> {
         let _files = lock_files();
         let node = self.node(id)?;
         let path = self.root.join(&node.path);
@@ -424,23 +453,27 @@ impl Workspace {
         Ok(SaveResult::Saved { version })
     }
 
-    /// Escribe el archivo y actualiza sus enlaces. Requiere tener `FILES_LOCK`.
+    /// Escribe el archivo y actualiza la base de datos. Requiere tener `FILES_LOCK`.
     fn write(&self, path: &str, content: &str) -> Result<String, AppError> {
+        let indexed = self.write_file(path, content)?;
+        self.store(std::slice::from_ref(&indexed))?;
+        Ok(indexed.version)
+    }
+
+    /// Escribe el archivo sin tocar la base de datos: devuelve lo que hay que guardar en ella.
+    pub fn write_file(&self, path: &str, content: &str) -> Result<Indexed, AppError> {
         let file = self.root.join(path);
         files::write_atomic(&file, content.as_bytes())?;
         let version = files::version(&fs::metadata(&file)?);
-        self.db.with(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            index(&tx, self.vault_id, path, &version, links_of(content))?;
-            tx.commit()
-        })?;
-        Ok(version)
+        Ok(Indexed::new(path, &version, content.to_owned()))
     }
 
-    fn create(&self, title: Option<&str>) -> Result<Node, AppError> {
+    fn create(&self, folder: &str, title: Option<&str>) -> Result<Node, AppError> {
         let _files = lock_files();
+        let title = title.map(files::validate_title).transpose()?;
+        let folder = self.ensure_folder(folder)?;
         if let Some(title) = title {
-            return self.create_named(files::validate_title(title)?);
+            return self.create_named(&folder, title);
         }
         let mut number = 1;
         loop {
@@ -448,18 +481,15 @@ impl Workspace {
                 1 => "Sin título".to_owned(),
                 n => format!("Sin título {n}"),
             };
-            match self.create_named(&title) {
+            match self.create_named(&folder, &title) {
                 Err(AppError::NodeExists) => number += 1,
                 result => return result,
             }
         }
     }
 
-    fn create_named(&self, title: &str) -> Result<Node, AppError> {
-        if self.find(title)?.is_some() {
-            return Err(AppError::NodeExists);
-        }
-        let path = format!("{title}.md");
+    fn create_named(&self, folder: &str, title: &str) -> Result<Node, AppError> {
+        let path = files::join(folder, &format!("{title}.md"));
         let file = self.root.join(&path);
         match File::create_new(&file) {
             Ok(_) => {}
@@ -469,9 +499,13 @@ impl Workspace {
             Err(e) => return Err(e.into()),
         }
         let version = files::version(&fs::metadata(&file)?);
-        let id = self
-            .db
-            .with(|conn| index(conn, self.vault_id, &path, &version, Vec::new()))?;
+        let id = self.db.with(|conn| {
+            index(
+                conn,
+                self.vault_id,
+                &Indexed::new(&path, &version, String::new()),
+            )
+        })?;
         Ok(Node {
             id,
             title: title.to_owned(),
@@ -479,84 +513,38 @@ impl Workspace {
         })
     }
 
-    /// Nodo al que lleva `[[name]]`. Si hay varios con ese nombre, el de ruta más corta.
-    fn find(&self, name: &str) -> Result<Option<i64>, AppError> {
+    /// Nodos que se llaman como dicen los enlaces, agrupados por nombre.
+    pub fn places<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashMap<String, Vec<Place>>, AppError> {
+        let names: HashSet<&str> = names.into_iter().collect();
         Ok(self.db.with(|conn| {
-            conn.prepare_cached(
-                "SELECT id FROM nodes WHERE vault_id = ?1 AND title_key = ?2
-                 ORDER BY length(path), path LIMIT 1",
-            )?
-            .query_row(params![self.vault_id, markdown::key(name)], |row| {
-                row.get(0)
-            })
-            .optional()
+            let mut find = conn.prepare_cached(
+                "SELECT id, path, folder_key FROM nodes WHERE vault_id = ?1 AND title_key = ?2",
+            )?;
+            names
+                .into_iter()
+                .map(|name| {
+                    let places = find
+                        .query_map(params![self.vault_id, name], |row| {
+                            Ok(Place {
+                                id: row.get(0)?,
+                                path: row.get(1)?,
+                                folder: row.get(2)?,
+                            })
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok((name.to_owned(), places))
+                })
+                .collect()
         })?)
     }
 
-    /// Cambia el nombre del archivo y de los enlaces que llevaban a él.
-    fn rename(&self, id: i64, title: &str) -> Result<RenameResult, AppError> {
-        let _files = lock_files();
-        let title = files::validate_title(title)?;
-        let node = self.node(id)?;
-        if node.title == title {
-            return Ok(RenameResult {
-                node,
-                not_updated: Vec::new(),
-            });
-        }
-
-        let (old_key, new_key) = (markdown::key(&node.title), markdown::key(title));
-        let was_link_target = self.find(&node.title)? == Some(id);
-        let path = match files::parent(&node.path) {
-            "" => format!("{title}.md"),
-            folder => format!("{folder}/{title}.md"),
-        };
-        let file = self.root.join(&path);
-        // Cambiar solo mayúsculas es válido aunque en Windows "ya exista" el archivo.
-        if old_key != new_key && (self.find(title)?.is_some() || file.exists()) {
-            return Err(AppError::NodeExists);
-        }
-
-        fs::rename(self.root.join(&node.path), &file)?;
-        self.db.with(|conn| {
-            conn.execute(
-                "UPDATE nodes SET path = ?1, title = ?2, title_key = ?3 WHERE id = ?4",
-                params![path, title, new_key, id],
-            )
-        })?;
-
-        let mut not_updated = Vec::new();
-        if was_link_target {
-            let sources: Vec<Node> = self.db.with(|conn| {
-                conn.prepare(
-                    "SELECT n.id, n.title, n.path FROM nodes n JOIN links l ON l.source_id = n.id
-                     WHERE n.vault_id = ?1 AND l.target_key = ?2",
-                )?
-                .query_map(params![self.vault_id, old_key], Node::from_row)?
-                .collect()
-            })?;
-            for source in sources {
-                if self.relink(&source, &old_key, title).is_err() {
-                    not_updated.push(source.title);
-                }
-            }
-        }
-        Ok(RenameResult {
-            node: Node {
-                id,
-                title: title.to_owned(),
-                path,
-            },
-            not_updated,
-        })
-    }
-
-    fn relink(&self, source: &Node, old_key: &str, new_title: &str) -> Result<(), AppError> {
-        let text = self.read(source.id)?.content;
-        if let Some(text) = markdown::rename_links(&text, old_key, new_title) {
-            self.write(&source.path, &text)?;
-        }
-        Ok(())
+    /// Nodo al que lleva `link` desde una nota situada en `folder`.
+    fn find(&self, link: &Link, folder: &str) -> Result<Option<i64>, AppError> {
+        let places = self.places([link.name.as_str()])?;
+        Ok(link.pick(&places[&link.name], &key(folder)).map(|p| p.id))
     }
 
     /// Envía el archivo a la papelera del sistema y quita el nodo de la base de datos.
@@ -571,66 +559,123 @@ impl Workspace {
         Ok(())
     }
 
-    fn graph(&self) -> Result<Graph, AppError> {
-        Ok(self.db.with(|conn| {
-            let nodes = conn
-                .prepare("SELECT id, title, path FROM nodes WHERE vault_id = ?1")?
+    pub fn graph(&self) -> Result<Graph, AppError> {
+        let (nodes, links) = self.db.with(|conn| {
+            let nodes: Vec<Node> = conn
+                .prepare("SELECT id, title, path FROM nodes WHERE vault_id = ?1 ORDER BY id")?
                 .query_map([self.vault_id], Node::from_row)?
                 .collect::<rusqlite::Result<_>>()?;
-            let links = conn
+            let links: Vec<(i64, Link)> = conn
                 .prepare(
-                    "SELECT source, target FROM (
-                         SELECT s.id AS source,
-                                (SELECT t.id FROM nodes t
-                                 WHERE t.vault_id = s.vault_id AND t.title_key = l.target_key
-                                 ORDER BY length(t.path), t.path LIMIT 1) AS target
-                         FROM nodes s JOIN links l ON l.source_id = s.id
-                         WHERE s.vault_id = ?1
-                     ) WHERE target IS NOT NULL AND target <> source",
+                    "SELECT s.id, l.name_key, l.folder_key, l.exact
+                     FROM nodes s JOIN links l ON l.source_id = s.id WHERE s.vault_id = ?1",
                 )?
-                .query_map([self.vault_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map([self.vault_id], |row| Ok((row.get(0)?, link_from(row, 1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            Ok(Graph { nodes, links })
-        })?)
+            Ok((nodes, links))
+        })?;
+
+        let mut places: HashMap<String, Vec<Place>> = HashMap::new();
+        let mut folders: HashMap<i64, String> = HashMap::new();
+        for node in &nodes {
+            let folder = key(files::parent(&node.path));
+            folders.insert(node.id, folder.clone());
+            places.entry(key(&node.title)).or_default().push(Place {
+                id: node.id,
+                path: node.path.clone(),
+                folder,
+            });
+        }
+        // Dos enlaces escritos de distinta forma pueden llevar al mismo nodo. Siempre en el mismo
+        // orden: la interfaz los compara para saber si el mapa cambió.
+        let links: BTreeSet<(i64, i64)> = links
+            .iter()
+            .filter_map(|(source, link)| {
+                let target = link.pick(places.get(&link.name)?, &folders[source])?.id;
+                (target != *source).then_some((*source, target))
+            })
+            .collect();
+        Ok(Graph {
+            nodes,
+            links: links.into_iter().collect(),
+        })
+    }
+
+    /// Enlaces que salen de unos nodos, como pares `(origen, destino)`.
+    pub fn links_from(&self, sources: &[i64]) -> Result<BTreeSet<(i64, i64)>, AppError> {
+        let links: Vec<(i64, String, Link)> = self.db.with(|conn| {
+            let mut find = conn.prepare_cached(
+                "SELECT s.id, s.path, l.name_key, l.folder_key, l.exact
+                 FROM links l JOIN nodes s ON s.id = l.source_id WHERE s.id = ?1",
+            )?;
+            let mut links = Vec::new();
+            for id in sources {
+                for link in find.query_map([id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, link_from(row, 2)?))
+                })? {
+                    links.push(link?);
+                }
+            }
+            Ok(links)
+        })?;
+        let places = self.places(links.iter().map(|(_, _, link)| link.name.as_str()))?;
+        Ok(links
+            .iter()
+            .filter_map(|(source, path, link)| {
+                let from = key(files::parent(path));
+                let target = link.pick(&places[&link.name], &from)?.id;
+                (target != *source).then_some((*source, target))
+            })
+            .collect())
     }
 
     /// Nodos que enlazan a este.
-    fn backlinks(&self, id: i64) -> Result<Vec<Node>, AppError> {
-        let node = self.node(id)?;
-        if self.find(&node.title)? != Some(id) {
-            return Ok(Vec::new());
-        }
-        Ok(self.db.with(|conn| {
+    pub fn backlinks(&self, id: i64) -> Result<Vec<Node>, AppError> {
+        let name = key(&self.node(id)?.title);
+        let places = &self.places([name.as_str()])?[&name];
+        let sources: Vec<(Node, Link)> = self.db.with(|conn| {
             conn.prepare(
-                "SELECT n.id, n.title, n.path FROM nodes n JOIN links l ON l.source_id = n.id
-                 WHERE n.vault_id = ?1 AND l.target_key = ?2 AND n.id <> ?3
-                 ORDER BY n.title_key",
+                "SELECT s.id, s.title, s.path, l.name_key, l.folder_key, l.exact
+                 FROM links l JOIN nodes s ON s.id = l.source_id
+                 WHERE l.name_key = ?2 AND s.vault_id = ?1 AND s.id <> ?3
+                 ORDER BY s.title_key, s.path",
             )?
-            .query_map(
-                params![self.vault_id, markdown::key(&node.title), id],
-                Node::from_row,
-            )?
+            .query_map(params![self.vault_id, name, id], |row| {
+                Ok((Node::from_row(row)?, link_from(row, 3)?))
+            })?
             .collect()
-        })?)
+        })?;
+        let mut nodes: Vec<Node> = sources
+            .into_iter()
+            .filter(|(source, link)| {
+                let target = link.pick(places, &key(files::parent(&source.path)));
+                target.is_some_and(|place| place.id == id)
+            })
+            .map(|(source, _)| source)
+            .collect();
+        nodes.dedup();
+        Ok(nodes)
     }
 
     fn render(&self, id: i64, content: &str) -> Result<String, AppError> {
         let node = self.node(id)?;
         let folder = files::parent(&node.path);
-        let resolve = |name: &str| {
-            let title = name.rsplit('/').next().unwrap_or(name);
-            let title = title.strip_suffix(".md").unwrap_or(title);
-            if matches!(self.find(title), Ok(Some(_))) {
-                return Target::Node;
-            }
-            // Obsidian enlaza los adjuntos solo por su nombre: `![[foto.png]]`.
-            [name.to_owned(), format!("{}/{name}", files::ATTACHMENTS)]
-                .into_iter()
-                .find(|path| files::locate(&self.root, path).is_some())
-                .map_or(Target::Missing, Target::File)
+        let find = |link: Option<Link>| {
+            link.and_then(|link| self.find(&link, folder).ok().flatten())
+                .map(Target::Node)
         };
-        Ok(markdown::render(content, resolve, |link| {
-            files::resolve(folder, link)
+        Ok(markdown::render(content, |link| match link {
+            Written::Wiki(path) => find(Link::wiki(path)).unwrap_or_else(|| {
+                // Obsidian enlaza los adjuntos solo por su nombre: `![[foto.png]]`.
+                [path.to_owned(), files::join(files::ATTACHMENTS, path)]
+                    .into_iter()
+                    .find(|path| files::locate(&self.root, path).is_some())
+                    .map_or(Target::Missing, Target::File)
+            }),
+            Written::File(dest) => match files::resolve(folder, dest) {
+                Some(path) => find(Link::file(&path)).unwrap_or(Target::File(path)),
+                None => Target::Missing,
+            },
         }))
     }
 
@@ -656,58 +701,117 @@ impl Workspace {
     }
 }
 
-fn links_of(text: &str) -> Vec<String> {
-    markdown::links(text).into_iter().collect()
+/// Lo que la base de datos guarda del contenido de un archivo.
+pub struct Indexed {
+    path: String,
+    version: String,
+    mentions: Mentions,
+    text: String,
+}
+
+impl Indexed {
+    pub fn new(path: &str, version: &str, text: String) -> Self {
+        Self {
+            path: path.to_owned(),
+            version: version.to_owned(),
+            mentions: markdown::mentions(&text, files::parent(path)),
+            text,
+        }
+    }
+}
+
+/// Reparte el trabajo en varios hilos y devuelve los resultados en el mismo orden. En Windows,
+/// abrir cada archivo nuevo tarda unos 5 ms (el antivirus, probablemente) y en una bóveda
+/// grande se acumula.
+pub fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(threads).max(1))
+            .map(|chunk| scope.spawn(|| chunk.iter().map(&work).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("falló un hilo de trabajo"))
+            .collect()
+    })
+}
+
+/// Lee un enlace de tres columnas seguidas: nombre, carpeta y si es exacto.
+pub fn link_from(row: &Row<'_>, first: usize) -> rusqlite::Result<Link> {
+    Ok(Link {
+        name: row.get(first)?,
+        folder: row.get(first + 1)?,
+        exact: row.get(first + 2)?,
+    })
 }
 
 /// Añade o actualiza un nodo y sus enlaces. Devuelve su id.
-fn index(
-    conn: &Connection,
-    vault_id: i64,
-    path: &str,
-    version: &str,
-    links: Vec<String>,
-) -> rusqlite::Result<i64> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let title = name.rsplit_once('.').map_or(name, |(title, _)| title);
+fn index(conn: &Connection, vault_id: i64, file: &Indexed) -> rusqlite::Result<i64> {
+    let path = file.path.as_str();
+    let title = files::title(path);
     let id = conn
         .prepare_cached(
-            "INSERT INTO nodes (vault_id, path, title, title_key, version)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO nodes (vault_id, path, title, title_key, folder_key, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (vault_id, path) DO UPDATE SET version = excluded.version
              RETURNING id",
         )?
         .query_row(
-            params![vault_id, path, title, markdown::key(title), version],
+            params![
+                vault_id,
+                path,
+                title,
+                key(title),
+                key(files::parent(path)),
+                file.version
+            ],
             |row| row.get(0),
         )?;
     conn.prepare_cached("DELETE FROM links WHERE source_id = ?1")?
         .execute([id])?;
-    let mut insert =
-        conn.prepare_cached("INSERT INTO links (source_id, target_key) VALUES (?1, ?2)")?;
-    for target in links {
-        insert.execute(params![id, target])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO links (source_id, name_key, folder_key, exact) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for link in &file.mentions.links {
+        insert.execute(params![id, link.name, link.folder, link.exact])?;
     }
+    conn.prepare_cached("DELETE FROM tags WHERE node_id = ?1")?
+        .execute([id])?;
+    let mut insert =
+        conn.prepare_cached("INSERT INTO tags (node_id, tag_key, tag) VALUES (?1, ?2, ?3)")?;
+    for (key, tag) in &file.mentions.tags {
+        insert.execute(params![id, key, tag])?;
+    }
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO node_text (rowid, title, body) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![id, title, file.text])?;
     Ok(id)
 }
 
+/// Envía un archivo o una carpeta a la papelera del sistema.
 #[cfg(not(test))]
-fn discard(file: &std::path::Path) -> Result<(), AppError> {
+pub fn discard(file: &std::path::Path) -> Result<(), AppError> {
     trash::delete(file).map_err(|e| AppError::Files(e.to_string()))
 }
 
 /// Las pruebas no deben llenar la papelera del equipo.
 #[cfg(test)]
-fn discard(file: &std::path::Path) -> Result<(), AppError> {
-    Ok(fs::remove_file(file)?)
+pub fn discard(file: &std::path::Path) -> Result<(), AppError> {
+    Ok(if file.is_dir() {
+        fs::remove_dir_all(file)
+    } else {
+        fs::remove_file(file)
+    }?)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::files::tests::TempDir;
 
-    fn vault(name: &str) -> (Workspace, TempDir) {
+    pub fn vault(name: &str) -> (Workspace, TempDir) {
         let dir = TempDir::new(name);
         let db = Db::in_memory().unwrap();
         db.with(|conn| {
@@ -729,24 +833,24 @@ mod tests {
         (workspace, dir)
     }
 
-    fn put(dir: &TempDir, path: &str, content: &str) {
+    pub fn put(dir: &TempDir, path: &str, content: &str) {
         let file = dir.0.join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, content).unwrap();
     }
 
-    fn text(dir: &TempDir, path: &str) -> String {
+    pub fn text(dir: &TempDir, path: &str) -> String {
         fs::read_to_string(dir.0.join(path)).unwrap()
     }
 
-    fn titles(nodes: &[Node]) -> Vec<&str> {
+    pub fn titles(nodes: &[Node]) -> Vec<&str> {
         let mut titles: Vec<_> = nodes.iter().map(|node| node.title.as_str()).collect();
         titles.sort_unstable();
         titles
     }
 
     /// Enlaces del mapa como pares de nombres.
-    fn edges(vault: &Workspace) -> Vec<(String, String)> {
+    pub fn edges(vault: &Workspace) -> Vec<(String, String)> {
         let graph = vault.graph().unwrap();
         let title = |id| {
             let node = graph.nodes.iter().find(|node| node.id == id).unwrap();
@@ -761,11 +865,11 @@ mod tests {
         edges
     }
 
-    fn edge(a: &str, b: &str) -> (String, String) {
+    pub fn edge(a: &str, b: &str) -> (String, String) {
         (a.into(), b.into())
     }
 
-    fn write(vault: &Workspace, node: &Node, content: &str) {
+    pub fn write(vault: &Workspace, node: &Node, content: &str) {
         let version = vault.read(node.id).unwrap().version;
         let saved = vault.save(node.id, content, Some(&version)).unwrap();
         assert!(matches!(saved, SaveResult::Saved { .. }));
@@ -774,27 +878,27 @@ mod tests {
     #[test]
     fn creates_a_file_per_node() {
         let (vault, dir) = vault("nodo-crear");
-        let idea = vault.create(Some("  Gran idea ")).unwrap();
+        let idea = vault.create("", Some("  Gran idea ")).unwrap();
         assert_eq!(
             (idea.title.as_str(), idea.path.as_str()),
             ("Gran idea", "Gran idea.md")
         );
         assert_eq!(text(&dir, "Gran idea.md"), "");
 
-        assert_eq!(vault.create(None).unwrap().title, "Sin título");
-        assert_eq!(vault.create(None).unwrap().title, "Sin título 2");
+        assert_eq!(vault.create("", None).unwrap().title, "Sin título");
+        assert_eq!(vault.create("", None).unwrap().title, "Sin título 2");
         assert!(matches!(
-            vault.create(Some("GRAN IDEA")),
+            vault.create("", Some("GRAN IDEA")),
             Err(AppError::NodeExists)
         ));
         assert!(matches!(
-            vault.create(Some("a/b")),
+            vault.create("", Some("a/b")),
             Err(AppError::InvalidInput(_))
         ));
 
         // La base de datos y la carpeta coinciden.
         assert_eq!(
-            titles(&vault.sync().unwrap()),
+            titles(&vault.sync().unwrap().nodes),
             ["Gran idea", "Sin título", "Sin título 2"]
         );
     }
@@ -802,8 +906,8 @@ mod tests {
     #[test]
     fn saves_and_links_nodes() {
         let (vault, dir) = vault("nodo-enlazar");
-        let a = vault.create(Some("A")).unwrap();
-        let b = vault.create(Some("B")).unwrap();
+        let a = vault.create("", Some("A")).unwrap();
+        let b = vault.create("", Some("B")).unwrap();
         write(&vault, &a, "Hola [[b]] y [[No existe]] y [[A]]");
 
         assert_eq!(text(&dir, "A.md"), "Hola [[b]] y [[No existe]] y [[A]]");
@@ -811,7 +915,7 @@ mod tests {
         assert_eq!(titles(&vault.backlinks(b.id).unwrap()), ["A"]);
 
         // El enlace pendiente aparece solo al crear el nodo que faltaba.
-        vault.create(Some("No existe")).unwrap();
+        vault.create("", Some("No existe")).unwrap();
         assert_eq!(edges(&vault), [edge("A", "B"), edge("A", "No existe")]);
 
         write(&vault, &a, "Sin enlaces");
@@ -819,9 +923,63 @@ mod tests {
     }
 
     #[test]
+    fn same_name_in_different_folders() {
+        let (vault, dir) = vault("nodo-repetido");
+        put(&dir, "Arte/Índice.md", "[[Plan]]");
+        put(&dir, "Casa/Índice.md", "[[Plan]] y [[Arte/Plan]]");
+        vault.sync().unwrap();
+        let arte = vault.create("arte", Some("Plan")).unwrap();
+        let casa = vault.create("Casa", Some("Plan")).unwrap();
+        assert_eq!(
+            arte.path, "Arte/Plan.md",
+            "respeta el nombre real de la carpeta"
+        );
+        assert!(matches!(
+            vault.create("Arte", Some("plan")),
+            Err(AppError::NodeExists)
+        ));
+
+        // Cada enlace prefiere el nodo de su propia carpeta.
+        let sources = |id| -> Vec<String> {
+            let nodes = vault.backlinks(id).unwrap();
+            nodes.into_iter().map(|node| node.path).collect()
+        };
+        assert_eq!(sources(arte.id), ["Arte/Índice.md", "Casa/Índice.md"]);
+        assert_eq!(sources(casa.id), ["Casa/Índice.md"]);
+        assert_eq!(edges(&vault).len(), 3);
+
+        // Al abrir un enlace pendiente a una carpeta nueva, también se crea la carpeta.
+        let new = vault.create("Nueva/Sub", Some("Hoja")).unwrap();
+        assert_eq!(new.path, "Nueva/Sub/Hoja.md");
+        assert!(vault.create("../fuera", Some("Hoja")).is_err());
+        assert_eq!(vault.sync().unwrap().folders.len(), 4);
+    }
+
+    #[test]
+    fn markdown_links_to_nodes_also_count() {
+        let (vault, dir) = vault("nodo-enlace-markdown");
+        put(
+            &dir,
+            "a/Uno.md",
+            "[dos](../b/Dos%20y%20medio.md#x) ![f](f.png)",
+        );
+        put(&dir, "b/Dos y medio.md", "");
+        let nodes = vault.sync().unwrap().nodes;
+        assert_eq!(edges(&vault), [edge("Uno", "Dos y medio")]);
+        let id = |title| nodes.iter().find(|node| node.title == title).unwrap().id;
+        let html = vault
+            .render(id("Uno"), "[dos](../b/Dos%20y%20medio.md#x)")
+            .unwrap();
+        assert!(
+            html.contains(&format!(r#"data-node="{}""#, id("Dos y medio"))),
+            "{html}"
+        );
+    }
+
+    #[test]
     fn never_overwrites_changes_made_outside() {
         let (vault, dir) = vault("nodo-conflicto");
-        let node = vault.create(Some("A")).unwrap();
+        let node = vault.create("", Some("A")).unwrap();
         let opened = vault.read(node.id).unwrap();
         put(&dir, "A.md", "escrito con otro programa");
 
@@ -845,9 +1003,24 @@ mod tests {
     fn keeps_windows_line_endings() {
         let (vault, dir) = vault("nodo-crlf");
         put(&dir, "A.md", "uno\r\ndos");
-        let node = vault.sync().unwrap().remove(0);
+        let node = vault.sync().unwrap().nodes.remove(0);
         write(&vault, &node, "uno\ndos\ntres");
         assert_eq!(text(&dir, "A.md"), "uno\r\ndos\r\ntres");
+    }
+
+    #[test]
+    fn sync_says_if_something_changed() {
+        let (vault, dir) = vault("avisa");
+        put(&dir, "A.md", "uno");
+        let node = vault.sync().unwrap().nodes.remove(0);
+        let changed = || vault.sync().unwrap().changed;
+        assert!(!changed());
+        vault.save(node.id, "lo mío", None).unwrap();
+        assert!(!changed(), "lo que guarda Vostok ya está al día");
+        put(&dir, "A.md", "de fuera");
+        assert!(changed() && !changed());
+        fs::remove_file(dir.0.join("A.md")).unwrap();
+        assert!(changed() && !changed());
     }
 
     #[test]
@@ -857,13 +1030,13 @@ mod tests {
         put(&dir, "sub/Hija.md", "");
         put(&dir, ".obsidian/Oculta.md", "");
         put(&dir, "foto.png", "");
-        assert_eq!(titles(&vault.sync().unwrap()), ["Hija", "Raíz"]);
+        assert_eq!(titles(&vault.sync().unwrap().nodes), ["Hija", "Raíz"]);
         assert_eq!(edges(&vault), [edge("Raíz", "Hija")]);
 
-        let before = vault.sync().unwrap();
+        let before = vault.sync().unwrap().nodes;
         put(&dir, "sub/Hija.md", "ahora enlaza a [[raíz]]");
         fs::rename(dir.0.join("foto.png"), dir.0.join("Nueva.md")).unwrap();
-        let after = vault.sync().unwrap();
+        let after = vault.sync().unwrap().nodes;
         assert_eq!(titles(&after), ["Hija", "Nueva", "Raíz"]);
         assert!(
             before.iter().all(|node| after.contains(node)),
@@ -872,55 +1045,15 @@ mod tests {
         assert_eq!(edges(&vault), [edge("Hija", "Raíz"), edge("Raíz", "Hija")]);
 
         fs::remove_file(dir.0.join("sub/Hija.md")).unwrap();
-        assert_eq!(titles(&vault.sync().unwrap()), ["Nueva", "Raíz"]);
+        assert_eq!(titles(&vault.sync().unwrap().nodes), ["Nueva", "Raíz"]);
         assert!(edges(&vault).is_empty());
-    }
-
-    #[test]
-    fn renaming_updates_links_everywhere() {
-        let (vault, dir) = vault("nodo-renombrar");
-        let idea = vault.create(Some("Idea")).unwrap();
-        let other = vault.create(Some("Otra")).unwrap();
-        write(&vault, &idea, "yo: [[Idea]]");
-        write(&vault, &other, "[[idea|alias]] y `[[Idea]]`");
-
-        let renamed = vault.rename(idea.id, "Gran idea").unwrap();
-        assert!(renamed.not_updated.is_empty());
-        assert_eq!(renamed.node.id, idea.id);
-        assert!(!dir.0.join("Idea.md").exists());
-        assert_eq!(text(&dir, "Gran idea.md"), "yo: [[Gran idea]]");
-        assert_eq!(text(&dir, "Otra.md"), "[[Gran idea|alias]] y `[[Idea]]`");
-        assert_eq!(edges(&vault), [edge("Otra", "Gran idea")]);
-
-        assert!(matches!(
-            vault.rename(idea.id, "OTRA"),
-            Err(AppError::NodeExists)
-        ));
-        assert_eq!(text(&dir, "Otra.md"), "[[Gran idea|alias]] y `[[Idea]]`");
-
-        // Cambiar solo las mayúsculas también funciona en Windows.
-        vault.rename(idea.id, "GRAN IDEA").unwrap();
-        assert_eq!(titles(&vault.sync().unwrap()), ["GRAN IDEA", "Otra"]);
-        assert_eq!(text(&dir, "Otra.md"), "[[GRAN IDEA|alias]] y `[[Idea]]`");
-    }
-
-    #[test]
-    fn renaming_does_not_overwrite_an_unknown_file() {
-        let (vault, dir) = vault("nodo-renombrar-existente");
-        let node = vault.create(Some("A")).unwrap();
-        put(&dir, "B.md", "recién llegado");
-        assert!(matches!(
-            vault.rename(node.id, "B"),
-            Err(AppError::NodeExists)
-        ));
-        assert_eq!(text(&dir, "B.md"), "recién llegado");
     }
 
     #[test]
     fn deletes_nodes() {
         let (vault, dir) = vault("nodo-borrar");
-        let a = vault.create(Some("A")).unwrap();
-        let b = vault.create(Some("B")).unwrap();
+        let a = vault.create("", Some("A")).unwrap();
+        let b = vault.create("", Some("B")).unwrap();
         write(&vault, &a, "[[B]]");
         vault.delete(b.id).unwrap();
         assert!(!dir.0.join("B.md").exists());
@@ -935,7 +1068,7 @@ mod tests {
         put(&source, "mi foto.png", "png");
         put(&source, "informe [1].pdf", "pdf");
         put(&dir, "sub/Nota.md", "");
-        let node = vault.sync().unwrap().remove(0);
+        let node = vault.sync().unwrap().nodes.remove(0);
 
         let sources = ["mi foto.png", "informe [1].pdf"].map(|name| source.0.join(name));
         let mut inserted = vault.attach(node.id, &sources).unwrap();
@@ -956,7 +1089,7 @@ mod tests {
     #[test]
     fn other_vaults_are_out_of_reach() {
         let (vault, dir) = vault("nodo-ajeno");
-        let node = vault.create(Some("A")).unwrap();
+        let node = vault.create("", Some("A")).unwrap();
         let other = Workspace {
             db: vault.db.clone(),
             vault_id: 2,
@@ -977,16 +1110,16 @@ mod tests {
             );
         }
         let first = std::time::Instant::now();
-        assert_eq!(vault.sync().unwrap().len(), 3000);
+        assert_eq!(vault.sync().unwrap().nodes.len(), 3000);
         let first = first.elapsed();
         let again = std::time::Instant::now();
         vault.sync().unwrap();
         let again = again.elapsed();
         let graph = std::time::Instant::now();
-        assert_eq!(vault.graph().unwrap().links.len(), 3000);
-        println!(
-            "3000 nodos: primera {first:?}, repetida {again:?}, mapa {:?}",
-            graph.elapsed()
-        );
+        let links = vault.graph().unwrap().links;
+        let graph = graph.elapsed();
+        assert_eq!(links.len(), 3000);
+        assert_eq!(vault.graph().unwrap().links, links);
+        println!("3000 nodos: primera {first:?}, repetida {again:?}, mapa {graph:?}");
     }
 }
