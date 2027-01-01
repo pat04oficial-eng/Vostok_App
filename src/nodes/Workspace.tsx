@@ -35,6 +35,7 @@ import {
   type Tag,
   type VaultNode,
 } from "./api";
+import { CalloutPicker } from "./CalloutPicker";
 import { CommandPalette } from "./CommandPalette";
 import { commandFor, type Command } from "./commands";
 import { dailyPath, fillTemplate, nearbyDaily, NOTE_SETTINGS } from "./daily";
@@ -89,6 +90,9 @@ const SAVE_STATE_MS = 400;
 const REOPENABLE = 20;
 const RECENT = 20;
 const RECENT_COMMANDS = 5;
+
+/** Ventanas que se abren desde aquí. */
+type DialogName = "notes" | "commands" | "templates" | "callouts" | "settings";
 /** Espera para releer las etiquetas y los alias cuando cambia alguna nota. */
 const UPDATE_NAMES_MS = 300;
 /** En ventanas más estrechas, el panel de detalles empieza oculto. */
@@ -113,7 +117,7 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
   const [changes, setChanges] = useState(0);
   const [newId, setNewId] = useState<number | null>(null);
   const [query, setQuery] = useState("");
-  const [dialog, setDialog] = useState<"notes" | "commands" | "templates" | "settings" | null>(null);
+  const [dialog, setDialog] = useState<DialogName | null>(null);
   const [noteSettings, setNoteSettings] = useState(NOTE_SETTINGS);
   /** Últimos comandos elegidos en la lista, primero el más reciente. */
   const [usedCommands, setUsedCommands] = useState<string[]>([]);
@@ -703,7 +707,11 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
             { id: "template", name: "Insertar una plantilla…", run: () => setDialog("templates") },
             { id: "date", name: "Insertar la fecha", run: () => actions.insert(formatDate(now(), DATE_FORMAT)) },
             { id: "time", name: "Insertar la hora", run: () => actions.insert(formatDate(now(), TIME_FORMAT)) },
-            { id: "link", name: "Enlazar nodo", run: actions.startLink },
+            { id: "link", name: "Enlazar nodo", run: () => actions.startLink() },
+            { id: "embed", name: "Incrustar un nodo", run: () => actions.startLink(true) },
+            { id: "callout", name: "Insertar un recuadro…", run: () => setDialog("callouts") },
+            { id: "highlight", name: "Resaltar lo seleccionado", run: actions.highlight },
+            { id: "comment", name: "Ocultar al leer lo seleccionado, como comentario", run: actions.comment },
             { id: "attach", name: "Insertar archivo…", run: actions.attach },
           ]
         : []),
@@ -1107,6 +1115,9 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
           onChoose={(template) => void insertTemplate(template)}
           onClose={closeDialog}
         />
+      )}
+      {dialog === "callouts" && (
+        <CalloutPicker onChoose={(kind) => nodeActions.current?.insertCallout(kind)} onClose={closeDialog} />
       )}
       {dialog === "settings" && (
         <NoteSettingsDialog

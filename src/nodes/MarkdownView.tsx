@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, type MouseEvent } fr
 import type { Vault } from "../vaults/api";
 import { renderNode, toggleTask, type Fragment } from "./api";
 import type { NodeDocument } from "./document";
-import { complete, follow, inNewTab, type LinkActions } from "./page";
+import { complete, follow, inNewTab, isEmbedded, type LinkActions } from "./page";
 
 const UPDATE_AFTER_MS = 200;
 
@@ -40,8 +40,12 @@ export function MarkdownView(props: Props) {
         shown.current = { html, text };
         if (html === before?.html) return;
         // El HTML llega ya saneado desde Rust (markdown.rs).
+        const folded = [...box.current.querySelectorAll("details")].map(({ open }) => open);
         box.current.innerHTML = html;
         complete(box.current, vault.path);
+        // Los recuadros que se abrieron o cerraron a mano siguen igual.
+        const details = box.current.querySelectorAll("details");
+        if (details.length === folded.length) details.forEach((element, i) => (element.open = folded[i]));
         if (!before) scroller.current!.scrollTop = memory.readerTop ?? 0;
         setReady(true);
       } catch (e) {
@@ -79,7 +83,8 @@ export function MarkdownView(props: Props) {
 
   async function toggle(checkbox: Element) {
     const { text } = shown.current!;
-    const index = [...box.current!.querySelectorAll("input[type=checkbox]")].indexOf(checkbox);
+    const own = [...box.current!.querySelectorAll("input[type=checkbox]")].filter((task) => !isEmbedded(task));
+    const index = own.indexOf(checkbox);
     try {
       const changed = await toggleTask(vault.id, text, index);
       // Si entretanto cambió el texto, la casilla puede ser otra.
@@ -96,7 +101,7 @@ export function MarkdownView(props: Props) {
       tabIndex={-1}
       onScroll={(e) => (memory.readerTop = e.currentTarget.scrollTop)}
     >
-      <article ref={box} onClick={onClick} onAuxClick={onClick} />
+      <article ref={box} className="page" onClick={onClick} onAuxClick={onClick} />
     </div>
   );
 }
@@ -104,7 +109,8 @@ export function MarkdownView(props: Props) {
 /** Deja a la vista un título, o lo que se encontró en el texto, seleccionado. */
 function reveal(article: HTMLElement, text: string, { line, from, to, parts, heading }: Fragment) {
   if (heading !== undefined) {
-    article.querySelectorAll("h1, h2, h3, h4, h5, h6")[heading]?.scrollIntoView();
+    const title = [...article.querySelectorAll("h1, h2, h3, h4, h5, h6")].filter((title) => !isEmbedded(title))[heading];
+    if (title) show(title, "start");
     return;
   }
   const found = parts.find(([, hit]) => hit)?.[0];
@@ -112,7 +118,9 @@ function reveal(article: HTMLElement, text: string, { line, from, to, parts, hea
   // El texto y la página no van línea a línea: se busca la misma aparición, contando las anteriores.
   const before = text.split("\n", line).map((part, i) => (i === line - 1 ? part.slice(0, from) : part));
   let skip = before.join("\n").split(found).length - 1;
-  const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT, ({ parentElement }) =>
+    isEmbedded(parentElement!) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+  );
   let place: { node: Node; at: number } | null = null;
   while (walker.nextNode() && skip >= 0) {
     const content = walker.currentNode.nodeValue!;
@@ -123,5 +131,13 @@ function reveal(article: HTMLElement, text: string, { line, from, to, parts, hea
   }
   if (!place) return;
   getSelection()?.setBaseAndExtent(place.node, place.at, place.node, place.at + to - from);
-  place.node.parentElement!.scrollIntoView({ block: "center" });
+  show(place.node.parentElement!, "center");
+}
+
+/** Abre los recuadros plegados en los que está y lo deja a la vista. */
+function show(element: Element, block: ScrollLogicalPosition) {
+  for (let folded = element.closest("details"); folded; folded = folded.parentElement!.closest("details")) {
+    folded.open = true;
+  }
+  element.scrollIntoView({ block });
 }

@@ -3,6 +3,7 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::Write,
@@ -25,7 +26,8 @@ use crate::{
     error::AppError,
     files,
     links::{Link, Place, key},
-    markdown::{self, Mentions, Target, Written},
+    markdown::{self, Mentions, Written},
+    render::{self, Notes, Target},
     vaults,
 };
 
@@ -33,6 +35,13 @@ use crate::{
 pub const MAX_INDEXED_BYTES: u64 = 5 * 1024 * 1024;
 /// Archivos que se leen de una vez: así una bóveda enorme no tiene que caber en memoria.
 const INDEX_BATCH: usize = 500;
+
+/// Cuánto texto de otras notas se muestra como mucho dentro de una.
+const MAX_EMBEDDED_BYTES: usize = 512 * 1024;
+/// Lo que cuenta cada una por lo menos: leer mil notas cortas también tarda.
+const MIN_EMBEDDED_BYTES: usize = 1024;
+/// Notas incrustadas unas dentro de otras.
+const MAX_EMBED_DEPTH: usize = 5;
 
 /// Evita que dos operaciones cambien los archivos de una bóveda a la vez.
 static FILES_LOCK: Mutex<()> = Mutex::new(());
@@ -210,10 +219,7 @@ pub async fn render_parts(
     session: State<'_, Session>,
 ) -> Result<Vec<String>, AppError> {
     in_vault(db, session, vault_id, move |vault| {
-        parts
-            .iter()
-            .map(|part| vault.render(node_id, part))
-            .collect()
+        vault.render_parts(node_id, &parts)
     })
     .await
 }
@@ -677,28 +683,23 @@ impl Workspace {
         Ok(nodes)
     }
 
+    /// `content` es todo el texto del nodo, que puede estar sin guardar.
     fn render(&self, id: i64, content: &str) -> Result<String, AppError> {
-        let node = self.node(id)?;
-        let folder = files::parent(&node.path);
-        let find = |link: Option<Link>| {
-            link.and_then(|link| self.find(&link, folder).ok().flatten())
-                .map(Target::Node)
-        };
-        Ok(markdown::render(content, |link| match link {
-            // `[[#Apartado]]`
-            Written::Wiki("") => Target::Node(id),
-            Written::Wiki(path) => find(Link::wiki(path)).unwrap_or_else(|| {
-                // Obsidian enlaza los adjuntos solo por su nombre: `![[foto.png]]`.
-                [path.to_owned(), files::join(files::ATTACHMENTS, path)]
-                    .into_iter()
-                    .find(|path| files::locate(&self.root, path).is_some())
-                    .map_or(Target::Missing, Target::File)
-            }),
-            Written::File(dest) => match files::resolve(folder, dest) {
-                Some(path) => find(Link::file(&path)).unwrap_or(Target::File(path)),
-                None => Target::Missing,
-            },
-        }))
+        let path = self.node(id)?.path;
+        let budget = Cell::new(MAX_EMBEDDED_BYTES);
+        let current = Some((id, content));
+        let page = Page::new(self, id, &path, current, &budget);
+        Ok(render::render(content, &page))
+    }
+
+    fn render_parts(&self, id: i64, parts: &[String]) -> Result<Vec<String>, AppError> {
+        let path = self.node(id)?.path;
+        let budget = Cell::new(MAX_EMBEDDED_BYTES);
+        let page = Page::new(self, id, &path, None, &budget);
+        Ok(parts
+            .iter()
+            .map(|part| render::render(part, &page))
+            .collect())
     }
 
     fn attach(&self, id: i64, sources: &[PathBuf]) -> Result<Vec<String>, AppError> {
@@ -720,6 +721,109 @@ impl Workspace {
         let node = self.node(id)?;
         let path = files::attach(&self.root, name, &mut bytes)?;
         Ok(files::markdown_for(files::parent(&node.path), &path))
+    }
+}
+
+/// Una nota que se está convirtiendo en HTML.
+struct Page<'a> {
+    vault: &'a Workspace,
+    id: i64,
+    folder: &'a str,
+    /// El nodo abierto y su texto, que puede estar sin guardar.
+    current: Option<(i64, &'a str)>,
+    /// Lo que se está mostrando, de fuera a dentro: nodo y apartado. Así ninguna nota se muestra
+    /// dentro de sí misma sin fin.
+    open: Vec<(i64, String)>,
+    /// Cuánto se puede mostrar aún de otras notas.
+    budget: &'a Cell<usize>,
+}
+
+impl<'a> Page<'a> {
+    fn new(
+        vault: &'a Workspace,
+        id: i64,
+        path: &'a str,
+        current: Option<(i64, &'a str)>,
+        budget: &'a Cell<usize>,
+    ) -> Self {
+        Self {
+            vault,
+            id,
+            folder: files::parent(path),
+            current,
+            open: vec![(id, String::new())],
+            budget,
+        }
+    }
+}
+
+impl Notes for Page<'_> {
+    fn resolve(&self, link: Written<'_>) -> Target {
+        let root = &self.vault.root;
+        let find = |link: Option<Link>| {
+            link.and_then(|link| self.vault.find(&link, self.folder).ok().flatten())
+                .map(Target::Node)
+        };
+        match link {
+            // `[[#Apartado]]`
+            Written::Wiki("") => Target::Node(self.id),
+            Written::Wiki(path) => find(Link::wiki(path)).unwrap_or_else(|| {
+                // Obsidian enlaza los adjuntos solo por su nombre: `![[foto.png]]`.
+                [path.to_owned(), files::join(files::ATTACHMENTS, path)]
+                    .into_iter()
+                    .find(|path| files::locate(root, path).is_some())
+                    .map_or(Target::Missing, Target::File)
+            }),
+            Written::File(dest) => match files::resolve(self.folder, dest) {
+                Some(path) => find(Link::file(&path)).unwrap_or(Target::File(path)),
+                None => Target::Missing,
+            },
+        }
+    }
+
+    fn embed(&self, id: i64, section: &str) -> Option<String> {
+        let hint = |text: &str| Some(format!("<p class=\"hint\">{text}</p>\n"));
+        let place = (id, key(section));
+        if self.open.len() > MAX_EMBED_DEPTH || self.open.contains(&place) {
+            return None;
+        }
+        let full = || hint("Aquí ya se muestra demasiado texto. Ábrela para verla.");
+        if self.budget.get() < MIN_EMBEDDED_BYTES {
+            return full();
+        }
+        let path = self.vault.node(id).ok()?.path;
+        let read;
+        let text = match self.current {
+            Some((current, text)) if current == id => text,
+            _ => {
+                if fs::metadata(self.vault.root.join(&path)).ok()?.len() > MAX_INDEXED_BYTES {
+                    return hint("Esta nota es demasiado larga para verla aquí.");
+                }
+                read = self.vault.text_to_index(&path);
+                &read
+            }
+        };
+        let text = match section {
+            "" => text,
+            section => match markdown::section(text, section) {
+                Some(text) => text,
+                None => return hint("Esta nota no tiene ese apartado."),
+            },
+        };
+        let cost = text.len().max(MIN_EMBEDDED_BYTES);
+        let Some(left) = self.budget.get().checked_sub(cost) else {
+            return full();
+        };
+        self.budget.set(left);
+        let mut open = self.open.clone();
+        open.push(place);
+        let page = Page {
+            id,
+            folder: files::parent(&path),
+            open,
+            ..*self
+        };
+        Some(render::render(text, &page))
     }
 }
 
@@ -923,6 +1027,63 @@ pub mod tests {
         let version = vault.read(node.id).unwrap().version;
         let saved = vault.save(node.id, content, Some(&version)).unwrap();
         assert!(matches!(saved, SaveResult::Saved { .. }));
+    }
+
+    #[test]
+    fn embeds_notes_and_sections() {
+        let (vault, dir) = vault("incrustadas");
+        put(
+            &dir,
+            "A.md",
+            "---\na: 1\n---\nhola [[b/Otra]] ![[B]] ![[A]]",
+        );
+        put(
+            &dir,
+            "b/B.md",
+            "# Uno\nuno [[Otra]] ![[A]] ![[#Dos]]\n## Dentro\ndentro\n# Dos\ndos ![[#Dos]]\n# Tres\ntres",
+        );
+        put(&dir, "b/Otra.md", "otra");
+        put(&dir, "Otra.md", "no es esta");
+        put(&dir, "Larga.md", &"x".repeat(MAX_EMBEDDED_BYTES / 2));
+        put(
+            &dir,
+            "Enorme.md",
+            &"x".repeat(MAX_INDEXED_BYTES as usize + 1),
+        );
+        let nodes = vault.sync().unwrap().nodes;
+        let id = |path: &str| nodes.iter().find(|n| n.path == path).unwrap().id;
+        let shown = |text: &str| vault.render(id("A.md"), text).unwrap();
+        let count = |page: &str, text: &str| page.matches(text).count();
+
+        // B se ve entera una vez, y dentro de ella ni A ni otra vez lo mismo.
+        let page = shown("hola ![[B]]");
+        for (text, times) in [
+            ("class=\"embed\"", 3),
+            ("uno ", 1),
+            ("hola", 1),
+            ("dos ", 3),
+            ("tres", 1),
+        ] {
+            assert_eq!(count(&page, text), times, "{text}: {page}");
+        }
+        // Sus enlaces se buscan desde su carpeta.
+        assert!(page.contains(&format!("data-node=\"{}\">Otra<", id("b/Otra.md"))));
+
+        let page = shown("![[B#uno]]");
+        assert!(page.contains("dentro") && !page.contains("tres"), "{page}");
+        assert!(shown("![[B#Nada]]").contains("no tiene ese apartado"));
+        // Lo que aún no se guardó también cuenta.
+        assert_eq!(count(&shown("![[#Yo]]\n\n# Yo\nnuevo"), "nuevo"), 2);
+        let parts = vault.render_parts(id("b/B.md"), &["![[#Tres]]".into(), "x".into()]);
+        let parts = parts.unwrap();
+        assert!(
+            parts[0].contains("tres") && parts[1] == "<p>x</p>\n",
+            "{parts:?}"
+        );
+
+        let page = shown("![[Larga]] ![[Larga]] ![[Larga]] ![[Enorme]]");
+        assert_eq!(count(&page, &"x".repeat(MAX_EMBEDDED_BYTES / 2)), 2);
+        assert_eq!(count(&page, "class=\"hint\""), 2);
     }
 
     #[test]

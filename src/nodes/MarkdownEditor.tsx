@@ -21,6 +21,7 @@ import { Parts } from "./editor/parts";
 import { plainProperties } from "./editor/properties";
 import { redraw, updateFocus } from "./editor/reveal";
 import { syntax } from "./editor/syntax";
+import { insertCallout, wrap } from "./editor/write";
 import { follow, type LinkActions } from "./page";
 import { readProperties } from "./properties";
 
@@ -28,8 +29,13 @@ export type EditorHandle = {
   insert: (text: string) => void;
   /** Como `insert`, pero nunca entre las propiedades del principio. */
   insertBelowProperties: (text: string) => void;
-  /** Escribe `[[]]` y abre la lista de nodos. */
-  startLink: () => void;
+  /** Escribe `[[]]`, o `![[]]` para incrustarlo, y abre la lista de nodos. */
+  startLink: (embedded?: boolean) => void;
+  /** Resalta lo seleccionado, o deja de hacerlo. */
+  highlight: () => void;
+  /** Convierte lo seleccionado en un comentario, o deja de serlo. */
+  comment: () => void;
+  insertCallout: (kind: string) => void;
   focus: () => void;
   /** Selecciona un tramo de una línea y lo deja a la vista. */
   reveal: (line: number, from: number, to: number) => void;
@@ -269,13 +275,17 @@ export function MarkdownEditor(props: Props) {
       if (editor.state.selection.main.from < end) editor.dispatch({ selection: { anchor: end } });
       insert(text);
     },
-    startLink() {
+    highlight: () => wrap(view.current!, "==", true),
+    comment: () => wrap(view.current!, "%%", false),
+    insertCallout: (kind) => insertCallout(view.current!, kind),
+    startLink(embedded = false) {
       const editor = view.current!;
       const { from, to } = editor.state.selection.main;
       const selected = editor.state.sliceDoc(from, to);
+      const open = embedded ? "![[" : "[[";
       editor.dispatch({
-        changes: { from, to, insert: `[[${selected}]]` },
-        selection: { anchor: from + 2 + selected.length },
+        changes: { from, to, insert: `${open}${selected}]]` },
+        selection: { anchor: from + open.length + selected.length },
       });
       editor.focus();
       startCompletion(editor);

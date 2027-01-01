@@ -1,4 +1,5 @@
 import { EditorView, WidgetType } from "@codemirror/view";
+import { calloutIcon } from "../callouts";
 import { complete, renderMath } from "../page";
 
 /** Los clics llegan al editor: así se puede poner el cursor ahí y ver su Markdown. */
@@ -40,11 +41,33 @@ export class PartWidget extends Widget {
   }
   toDOM(view: EditorView) {
     const element = document.createElement(this.block ? "div" : "span");
-    element.className = this.block ? "cm-part cm-block" : "cm-part";
+    element.className = this.block ? "cm-part cm-block page" : "cm-part";
     element.append(this.content.cloneNode(true));
     complete(element, this.vaultPath);
     // El alto no se sabe hasta que se carga.
     for (const image of element.querySelectorAll("img")) image.onload = () => view.requestMeasure();
+    // Al abrir o cerrar un recuadro también cambia. Este aviso solo llega así a los de fuera.
+    element.addEventListener("toggle", () => view.requestMeasure(), true);
+    return element;
+  }
+}
+
+/** Lo que se ve en lugar de `[!clase]`: el icono y, si no se escribió otro, su título. */
+export class CalloutWidget extends Widget {
+  constructor(
+    readonly kind: string,
+    readonly title: string,
+  ) {
+    super();
+  }
+  eq(other: CalloutWidget) {
+    return other.kind === this.kind && other.title === this.title;
+  }
+  toDOM() {
+    const element = document.createElement("span");
+    element.className = "cm-callout-mark";
+    element.dataset.callout = this.kind;
+    element.append(calloutIcon(this.kind), this.title);
     return element;
   }
 }

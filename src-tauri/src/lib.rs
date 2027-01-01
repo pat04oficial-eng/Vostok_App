@@ -1,4 +1,6 @@
 mod auth;
+mod callouts;
+mod comments;
 mod context;
 mod db;
 mod error;
@@ -8,6 +10,7 @@ mod links;
 mod markdown;
 mod nodes;
 mod properties;
+mod render;
 mod search;
 mod tags;
 mod tree;

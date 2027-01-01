@@ -2,7 +2,7 @@ import { EditorState, StateField, type Text, type Transaction } from "@codemirro
 import { Decoration, EditorView, type DecorationSet } from "@codemirror/view";
 
 /** Dónde empieza lo que no son propiedades. Igual que `readProperties`, sin leer toda la nota. */
-function bodyStart(doc: Text) {
+export function bodyStart(doc: Text) {
   if (!/^\uFEFF?---[ \t]*$/.test(doc.line(1).text)) return 0;
   for (let number = 2; number < doc.lines; number++) {
     const line = doc.line(number);

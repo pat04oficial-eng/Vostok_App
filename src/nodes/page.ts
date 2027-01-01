@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import katex from "katex";
 import "katex/dist/katex.min.css";
 import { openAttachment, type Fragment } from "./api";
+import { calloutIcon } from "./callouts";
 
 /** Qué hacer con los enlaces de una nota. */
 export type LinkActions = {
@@ -36,7 +37,10 @@ export function follow(link: HTMLElement, newTab: boolean, vaultId: number, acti
 export const inNewTab = (event: { button: number; ctrlKey: boolean; metaKey: boolean }) =>
   event.button === 1 || event.ctrlKey || event.metaKey;
 
-/** Añade lo que Rust no puede generar: rutas de las imágenes locales y fórmulas. */
+/** Lo que se ve de otras notas dentro de esta. */
+export const isEmbedded = (element: Element) => element.closest(".embed") !== null;
+
+/** Añade lo que Rust no puede generar: rutas de las imágenes locales, fórmulas e iconos. */
 export function complete(page: HTMLElement, vaultPath: string) {
   const separator = vaultPath.includes("\\") ? "\\" : "/";
   for (const image of page.querySelectorAll<HTMLImageElement>("img[data-file]")) {
@@ -46,6 +50,11 @@ export function complete(page: HTMLElement, vaultPath: string) {
   for (const formula of page.querySelectorAll<HTMLElement>(".math")) {
     renderMath(formula, formula.textContent ?? "", formula.classList.contains("math-display"));
   }
+  for (const title of page.querySelectorAll<HTMLElement>(".callout-title")) {
+    title.prepend(calloutIcon(title.parentElement!.dataset.callout));
+  }
+  // Una tarea de otra nota se marca en ella.
+  for (const task of page.querySelectorAll<HTMLInputElement>(".embed input")) task.disabled = true;
 }
 
 export function renderMath(element: HTMLElement, formula: string, displayMode: boolean) {

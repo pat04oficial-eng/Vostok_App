@@ -4,10 +4,11 @@ import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate
 import type { SyntaxNode } from "@lezer/common";
 import { inNewTab } from "../page";
 import { blocks } from "./blocks";
+import { inComment } from "./comments";
 import type { Parts } from "./parts";
 import { bodyOf, hideProperties } from "./properties";
 import { isAffected, isPressed, isRevealed, press, revealing } from "./reveal";
-import { CheckboxWidget, MathWidget, PartWidget, ShapeWidget } from "./widgets";
+import { CalloutWidget, CheckboxWidget, MathWidget, PartWidget, ShapeWidget } from "./widgets";
 
 type Options = {
   parts: Parts;
@@ -40,8 +41,9 @@ export function live({ parts, vaultPath, onFollow }: Options): Extension {
 
   const clicks = EditorView.domEventHandlers({
     mousedown(event, view) {
-      // El cursor no se mueve al pulsar un enlace o una casilla.
-      if (linkOf(event) || isTask(event.target)) {
+      // El cursor no se mueve al pulsar un enlace, una casilla o el título de un recuadro plegable.
+      const onSummary = event.target instanceof Element && event.target.closest("summary");
+      if (linkOf(event) || isTask(event.target) || onSummary) {
         event.preventDefault();
         return true;
       }
@@ -116,6 +118,30 @@ function format(view: EditorView, parts: Parts, vaultPath: string): DecorationSe
     }
   };
 
+  function quote(node: SyntaxNode) {
+    const isInside = node.parent!.name === "Blockquote";
+    const first = doc.lineAt(node.from);
+    const [, before = "", mark] = /^(>[ \t]*)(\[![^\]]+\][+-]?)/.exec(first.text.slice(node.from - first.from)) ?? [];
+    const callout = mark && parts.get(`> ${mark}`)?.querySelector<HTMLElement>("[data-callout]");
+    if (!callout) {
+      if (!isInside) markLines(quoteLine, node.from, node.to);
+      return;
+    }
+    const kind = callout.dataset.callout!;
+    if (!isInside) {
+      const attributes = { "data-callout": kind };
+      markLines(Decoration.line({ class: "cm-callout", attributes }), node.from, node.to);
+      markLines(Decoration.line({ class: "cm-callout-end" }), doc.lineAt(node.to).from, node.to);
+    }
+    if (first.from < visible.from) return;
+    ranges.push(Decoration.line({ class: "cm-callout-title" }).range(first.from));
+    if (lineRevealed(first.from)) return;
+    const at = node.from + before.length;
+    const end = afterSpaces(at + mark.length);
+    const title = end < first.to ? "" : callout.querySelector(".callout-title")!.textContent!;
+    replace(Decoration.replace({ widget: new CalloutWidget(kind, title) }), at, end);
+  }
+
   function link(node: SyntaxNode) {
     const { name, from, to } = node;
     let source = state.sliceDoc(from, to);
@@ -125,8 +151,6 @@ function format(view: EditorView, parts: Parts, vaultPath: string): DecorationSe
       const alias = source.indexOf("|") + 1;
       text = { from: from + (alias || open), to: to - 2 };
     } else if (name === "URL") {
-      // Al leer, "www.x.com" y los correos sin más son texto corriente.
-      if (!/^https?:/i.test(source)) return;
       source = `<${source}>`;
     } else if (name === "Autolink") {
       text = { from: from + 1, to: to - 1 };
@@ -139,7 +163,7 @@ function format(view: EditorView, parts: Parts, vaultPath: string): DecorationSe
 
     const content = parts.get(source);
     const isShown = revealed(from, to);
-    const image = content?.querySelector("img");
+    const image = content?.querySelector(".embed") ? null : content?.querySelector("img");
     if (image) {
       const widget = new PartWidget(image, vaultPath, false);
       if (isShown) ranges.push(Decoration.widget({ widget, side: 1 }).range(to));
@@ -168,6 +192,7 @@ function format(view: EditorView, parts: Parts, vaultPath: string): DecorationSe
       enter({ name, from, to, node }) {
         // Lo que empieza antes son las propiedades.
         if (from < body) return name === "Document";
+        if (inComment(state, from, to)) return false;
         switch (name) {
           case "HeaderMark":
             if (!node.parent!.name.startsWith("ATX") || lineRevealed(from)) break;
@@ -176,6 +201,7 @@ function format(view: EditorView, parts: Parts, vaultPath: string): DecorationSe
             break;
           case "EmphasisMark":
           case "StrikethroughMark":
+          case "HighlightMark":
             if (!revealed(node.parent!.from, node.parent!.to)) hide(from, to);
             break;
           case "InlineCode":
@@ -212,7 +238,7 @@ function format(view: EditorView, parts: Parts, vaultPath: string): DecorationSe
             break;
           }
           case "Blockquote":
-            if (node.parent!.name !== "Blockquote") markLines(quoteLine, from, to);
+            quote(node);
             break;
           case "QuoteMark":
             if (!lineRevealed(from)) hide(from, Math.min(afterSpaces(to), to + 1));

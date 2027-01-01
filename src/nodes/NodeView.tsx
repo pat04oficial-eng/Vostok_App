@@ -14,11 +14,10 @@ import { VersionsDialog } from "./VersionsDialog";
 export type NodeMemory = { editor?: EditorMemory; readerTop?: number };
 
 /** Lo que se le puede pedir a la nota que se está viendo. Lo que escribe, solo al editarla. */
-export type NodeActions = {
+export type NodeActions = Pick<EditorHandle, "startLink" | "highlight" | "comment" | "insertCallout"> & {
   rename: () => void;
   showVersions: () => void;
   addProperty: () => void;
-  startLink: () => void;
   attach: () => void;
   insert: (text: string) => void;
   /** Inserta una nota entera: su texto donde está el cursor y sus propiedades con las demás. */
@@ -111,7 +110,10 @@ export function NodeView({
     rename: () => title.current!.select(),
     showVersions: () => setVersions(true),
     addProperty: () => setAddingProperty(true),
-    startLink: () => editor.current!.startLink(),
+    startLink: (embedded) => editor.current!.startLink(embedded),
+    highlight: () => editor.current!.highlight(),
+    comment: () => editor.current!.comment(),
+    insertCallout: (kind) => editor.current!.insertCallout(kind),
     attach,
     insert: (text) => editor.current!.insert(text),
     insertNote(text) {

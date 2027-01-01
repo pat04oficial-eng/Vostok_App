@@ -10,6 +10,7 @@
   --error: light-dark(#b42318, #ff9d94);
   --added: light-dark(#14713a, #6fd391);
   --hover: light-dark(#0000000d, #ffffff12);
+  --mark: light-dark(#ffe27a, #514200);
   --line: color-mix(in srgb, var(--border) 40%, transparent);
   /* Colores de las etiquetas en el mapa, comprobados con cada fondo y con daltonismo. */
   --tag-1: light-dark(#f47230, #e76624);
@@ -1261,6 +1262,38 @@ kbd {
   background: linear-gradient(var(--line), var(--line)) 20px / 3px 100% no-repeat;
 }
 
+.editor .cm-callout {
+  --quote: var(--text);
+  padding-inline: 34px;
+  background:
+    linear-gradient(var(--callout), var(--callout)) 20px / 3px 100% no-repeat,
+    linear-gradient(var(--callout-fill), var(--callout-fill)) 20px / calc(100% - 40px) 100% no-repeat;
+}
+
+.editor .cm-callout-title {
+  font-weight: 600;
+}
+
+.editor .cm-callout.cm-callout-title {
+  padding-top: 8px;
+}
+
+.editor .cm-callout-end {
+  padding-bottom: 8px;
+}
+
+/* Un comentario no lleva formato, aunque por dentro parezca un título o un enlace. */
+.editor .cm-comment,
+.editor .cm-comment span {
+  font-family: inherit;
+  font-size: 1rem;
+  font-style: normal;
+  font-weight: 400;
+  text-decoration: none;
+  color: var(--muted);
+  background: none;
+}
+
 .editor .cm-bullet {
   color: var(--muted);
 }
@@ -1282,8 +1315,13 @@ kbd {
   padding: 4px 20px;
 }
 
-.editor .cm-block table {
-  margin: 0;
+.editor .cm-block > :last-child {
+  margin-bottom: 0;
+}
+
+/* El editor respeta los espacios, y los del HTML no significan nada. */
+.editor .cm-part {
+  white-space: normal;
 }
 
 .editor .cm-math.cm-block {
@@ -1349,29 +1387,28 @@ kbd {
   user-select: text;
 }
 
-.reader article > :first-child {
+.page > :first-child {
   margin-top: 0;
 }
 
-.reader :is(h1, h2, h3, h4, h5, h6) {
+.page :is(h1, h2, h3, h4, h5, h6) {
   margin: 1.4em 0 0.5em;
   line-height: 1.25;
 }
 
-.reader h2 {
+.page h2 {
   font-size: 1.35rem;
 }
 
-.reader h3 {
+.page h3 {
   font-size: 1.15rem;
 }
 
-.reader article p,
-.reader :is(ul, ol, blockquote, pre, table) {
+.page :is(p, ul, ol, blockquote, pre, table, .callout, .embed) {
   margin: 0 0 0.9em;
 }
 
-.reader li p {
+.page li p {
   margin: 0;
 }
 
@@ -1395,10 +1432,100 @@ kbd {
   border-radius: 7px;
 }
 
-.reader blockquote {
+.page blockquote {
   padding-left: 14px;
   color: var(--muted);
   border-left: 3px solid var(--line);
+}
+
+[data-callout] {
+  --callout: var(--accent);
+  --callout-fill: color-mix(in srgb, var(--callout) 10%, transparent);
+}
+
+[data-callout="abstract"],
+[data-callout="tip"] {
+  --callout: var(--tag-2);
+}
+
+[data-callout="success"] {
+  --callout: var(--tag-5);
+}
+
+[data-callout="question"],
+[data-callout="warning"] {
+  --callout: var(--tag-3);
+}
+
+[data-callout="failure"],
+[data-callout="danger"],
+[data-callout="bug"] {
+  --callout: var(--tag-7);
+}
+
+[data-callout="example"] {
+  --callout: var(--tag-6);
+}
+
+[data-callout="quote"] {
+  --callout: var(--muted);
+}
+
+.callout {
+  padding: 8px 14px;
+  border-left: 3px solid var(--callout);
+  background: var(--callout-fill);
+}
+
+.callout > :last-child,
+.embed > :last-child {
+  margin-bottom: 0;
+}
+
+.page .callout-title {
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+summary.callout-title {
+  cursor: pointer;
+}
+
+details.callout:not([open]) > .callout-title {
+  margin-bottom: 0;
+}
+
+.callout-icon,
+:is(.callout-title, .cm-callout-mark) svg {
+  width: 1.2em;
+  height: 1.2em;
+  margin-right: 7px;
+  vertical-align: -0.22em;
+  fill: none;
+  stroke: var(--callout);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.embed {
+  padding-left: 14px;
+  border-left: 3px solid color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.page .embed-title {
+  margin-bottom: 6px;
+  font-size: 0.87rem;
+}
+
+.page .embed-title + * {
+  margin-top: 0;
+}
+
+mark {
+  color: inherit;
+  background: var(--mark);
+  border-radius: 2px;
 }
 
 :is(.reader, .editor) code {
@@ -1409,14 +1536,14 @@ kbd {
   border-radius: 4px;
 }
 
-.reader pre {
+.page pre {
   padding: 12px 14px;
   overflow-x: auto;
   background: var(--hover);
   border-radius: 7px;
 }
 
-.reader pre code {
+.page pre code {
   padding: 0;
   background: none;
 }
@@ -1432,12 +1559,12 @@ kbd {
   border: 1px solid var(--line);
 }
 
-.reader hr {
+.page hr {
   border: 0;
   border-top: 1px solid var(--line);
 }
 
-.reader input[type="checkbox"] {
+.page input[type="checkbox"] {
   margin-right: 6px;
   vertical-align: -2px;
 }

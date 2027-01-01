@@ -150,6 +150,10 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT, WITHOUT ROWID;
     UPDATE nodes SET version = '';
     ",
+    // Los comentarios ya no cuentan al buscar enlaces, etiquetas y tareas.
+    "
+    UPDATE nodes SET version = '';
+    ",
 ];
 
 /// Conexión compartida a SQLite. Clonarla es barato: todas las copias usan la misma.

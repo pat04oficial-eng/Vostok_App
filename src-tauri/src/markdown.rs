@@ -1,22 +1,22 @@
 //! Lectura y conversión del Markdown de los nodos.
 //!
 //! El mismo analizador decide qué es un enlace al indexar, al renombrar y al mostrar,
-//! así que un `[[texto]]` dentro de código o de una fórmula nunca cuenta como enlace.
+//! así que un `[[texto]]` dentro de código, de una fórmula o de un comentario nunca cuenta como
+//! enlace.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::Range,
 };
 
 use pulldown_cmark::{
-    CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html,
+    CowStr, Event, LinkType, OffsetIter, Options, Parser, Tag, TagEnd, TextMergeStream,
 };
 use serde::Serialize;
 
-use percent_encoding::percent_decode_str;
-
 use crate::{
-    files,
+    callouts, comments, files,
     links::{Link, key},
     properties, search, tags,
 };
@@ -27,14 +27,6 @@ const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
     .union(Options::ENABLE_MATH)
     .union(Options::ENABLE_WIKILINKS);
-
-/// A qué apunta un enlace.
-pub enum Target {
-    Node(i64),
-    /// Archivo de la bóveda, con su ruta relativa a ella.
-    File(String),
-    Missing,
-}
 
 /// Destino de un enlace como aparece en el texto, sin la sección.
 pub enum Written<'a> {
@@ -64,18 +56,44 @@ pub fn split(text: &str) -> (Range<usize>, usize) {
     (start..start, start)
 }
 
-/// Lee una nota sin sus propiedades.
-fn parse(text: &str) -> impl Iterator<Item = Event<'_>> {
-    let body = &text[split(text).1..];
-    let events = Parser::new_ext(body, OPTIONS).into_offset_iter();
-    TextMergeStream::new(events.flat_map(|(event, range)| {
+/// Lo que se ve al leer: el texto con sus propiedades y comentarios en blanco. Mide lo mismo, así
+/// que las posiciones valen para los dos.
+pub fn visible(text: &str) -> Cow<'_, str> {
+    let (_, body) = split(text);
+    let comments = comments::find(&text[body..]);
+    if body == 0 && comments.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    let (properties, body) = bytes.split_at_mut(body);
+    for byte in properties {
+        if !matches!(byte, b'\n' | b'\r') {
+            *byte = b' ';
+        }
+    }
+    comments::hide(body, &comments);
+    Cow::Owned(String::from_utf8(bytes).expect("solo se borran caracteres enteros"))
+}
+
+/// Lee lo visible de una nota. Cada elemento lleva su posición en el texto.
+fn read(visible: &str) -> OffsetIter<'_> {
+    Parser::new_ext(visible, OPTIONS).into_offset_iter()
+}
+
+/// Como `read`, sin posiciones y con cada texto de una pieza.
+pub fn parse(visible: &str) -> impl Iterator<Item = Event<'_>> {
+    TextMergeStream::new(read(visible).flat_map(|(event, range)| {
         match event {
-            // `\#` no empieza una etiqueta: se separa del texto que sigue.
+            // `\#`, `\=` y `\[` no empiezan una etiqueta, un resaltado ni un recuadro: se separan
+            // del texto que sigue.
             Event::Text(CowStr::Borrowed(text))
-                if text.starts_with('#') && body[..range.start].ends_with('\\') =>
+                if text.starts_with(['#', '=', '[']) && visible[..range.start].ends_with('\\') =>
             {
-                let hash = Event::InlineHtml(CowStr::Borrowed("#"));
-                [Some(hash), Some(Event::Text(text[1..].into()))]
+                let (sign, rest) = text.split_at(1);
+                [
+                    Some(Event::InlineHtml(sign.into())),
+                    Some(Event::Text(rest.into())),
+                ]
             }
             event => [Some(event), None],
         }
@@ -105,7 +123,7 @@ pub fn mentions(text: &str, folder: &str) -> Mentions {
     let mut links = BTreeSet::new();
     let mut found = tags::unique(tags::in_properties(properties));
     let mut literal = Literal::default();
-    for event in parse(text) {
+    for event in parse(&visible(text)) {
         if !literal.follow(&event)
             && let Event::Text(text) = &event
         {
@@ -151,12 +169,8 @@ fn link(event: Event<'_>, folder: &str) -> Option<Link> {
 
 /// Cada enlace con su posición, en orden y aunque se repitan.
 pub fn written_links(text: &str, folder: &str) -> Vec<(Range<usize>, Link)> {
-    let (_, body) = split(text);
-    let mut links: Vec<_> = Parser::new_ext(&text[body..], OPTIONS)
-        .into_offset_iter()
-        .filter_map(|(event, range)| {
-            Some((body + range.start..body + range.end, link(event, folder)?))
-        })
+    let mut links: Vec<_> = read(&visible(text))
+        .filter_map(|(event, range)| Some((range, link(event, folder)?)))
         .collect();
     links.sort_by_key(|(range, _)| range.start);
     links
@@ -173,16 +187,15 @@ pub struct Heading {
 
 /// Títulos de una nota, en el mismo orden en que los muestra `render`.
 pub fn outline(text: &str) -> Vec<Heading> {
-    let (_, body) = split(text);
+    let text = visible(text);
     let mut headings: Vec<Heading> = Vec::new();
     let mut inside = false;
     let (mut line, mut counted) = (1, 0);
-    for (event, range) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
+    for (event, range) in read(&text) {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
-                let start = body + range.start;
-                line += text[counted..start].matches('\n').count();
-                counted = start;
+                line += text[counted..range.start].matches('\n').count();
+                counted = range.start;
                 inside = true;
                 headings.push(Heading {
                     level: level as u8,
@@ -190,7 +203,14 @@ pub fn outline(text: &str) -> Vec<Heading> {
                     line,
                 });
             }
-            Event::End(TagEnd::Heading(_)) => inside = false,
+            Event::End(TagEnd::Heading(_)) => {
+                inside = false;
+                let written = &mut headings.last_mut().unwrap().text;
+                if written.contains(comments::FILLER) {
+                    written.retain(|c| c != comments::FILLER);
+                    *written = written.trim().to_owned();
+                }
+            }
             Event::Text(part) | Event::Code(part) | Event::InlineMath(part) if inside => {
                 headings.last_mut().unwrap().text.push_str(&part);
             }
@@ -206,9 +226,31 @@ pub fn outline(text: &str) -> Vec<Heading> {
 /// El título al que lleva `#Apartado` o `#Apartado#Dentro`, y su posición entre todos. Sirven
 /// tanto el título como está escrito como su forma en las direcciones web: `#mi-apartado`.
 pub fn find_section(text: &str, section: &str) -> Option<(usize, Heading)> {
+    let headings = outline(text);
+    let at = position(&headings, section)?;
+    headings.into_iter().nth(at).map(|heading| (at, heading))
+}
+
+/// El tramo que ocupa un apartado, con su título: llega hasta el siguiente que no va dentro.
+pub fn section<'a>(text: &'a str, section: &str) -> Option<&'a str> {
+    let headings = outline(text);
+    let at = position(&headings, section)?;
+    let Heading { level, line, .. } = headings[at];
+    let next = headings[at + 1..]
+        .iter()
+        .find(|heading| heading.level <= level);
+    let mut lines = text.split_inclusive('\n');
+    let start: usize = lines.by_ref().take(line - 1).map(str::len).sum();
+    let length: usize = match next {
+        Some(next) => lines.take(next.line - line).map(str::len).sum(),
+        None => text.len() - start,
+    };
+    Some(&text[start..start + length])
+}
+
+fn position(headings: &[Heading], section: &str) -> Option<usize> {
     let simple =
         |text: &str| -> Vec<String> { search::words(text).map(|(_, word)| key(word)).collect() };
-    let headings = outline(text);
     let mut found: Option<usize> = None;
     for name in section
         .split('#')
@@ -226,8 +268,7 @@ pub fn find_section(text: &str, section: &str) -> Option<(usize, Heading)> {
                 .position(|text| text == name)?;
         found = Some(at);
     }
-    let at = found?;
-    headings.into_iter().nth(at).map(|heading| (at, heading))
+    found
 }
 
 /// Un tramo de texto corriente, donde se puede escribir un enlace.
@@ -237,22 +278,32 @@ pub struct Plain {
     pub in_table: bool,
 }
 
-/// Lo que no es código, fórmula, enlace, dirección web, etiqueta ni propiedad.
+/// Lo que no es código, fórmula, comentario, enlace, dirección web, etiqueta, propiedad ni la
+/// clase de un recuadro.
 pub fn plain(text: &str) -> Vec<Plain> {
-    let (_, body) = split(text);
+    let text = &*visible(text);
     let mut literal = Literal::default();
     let mut in_table = false;
+    let mut in_quote = false;
+    let mut quotes = HashSet::new();
     let mut runs: Vec<Plain> = Vec::new();
-    for (event, range) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
+    for (event, range) in read(text) {
         match event {
             Event::Start(Tag::Table(_)) => in_table = true,
             Event::End(TagEnd::Table) => in_table = false,
             _ => {}
         }
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => in_quote = true,
+            Event::Start(Tag::Paragraph) if in_quote => {
+                quotes.insert(range.start);
+                in_quote = false;
+            }
+            _ => in_quote = false,
+        }
         if literal.follow(&event) || !matches!(event, Event::Text(_)) {
             continue;
         }
-        let range = body + range.start..body + range.end;
         match runs.last_mut() {
             // El analizador parte el texto donde hay un signo que pudo ser formato.
             Some(last) if last.range.end == range.start => last.range.end = range.end,
@@ -265,7 +316,13 @@ pub fn plain(text: &str) -> Vec<Plain> {
         let run = &text[range.clone()];
         let mut taken: Vec<Range<usize>> = find_urls(run)
             .chain(tags::find(run).into_iter().map(|(range, _)| range))
+            .chain(comments::hidden(run))
             .collect();
+        if quotes.contains(&range.start)
+            && let Some(callout) = callouts::read(run)
+        {
+            taken.push(0..run.len() - callout.rest.len());
+        }
         taken.sort_by_key(|range| range.start);
         let mut at = range.start;
         for taken in taken {
@@ -334,12 +391,10 @@ pub fn rewrite(text: &str, change: impl Fn(Written<'_>) -> Option<String>) -> Re
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut complete = true;
 
-    let (_, body) = split(text);
-    for (event, range) in Parser::new_ext(&text[body..], OPTIONS).into_offset_iter() {
+    for (event, range) in read(&visible(text)) {
         let Some((link_type, dest)) = destination(event) else {
             continue;
         };
-        let range = body + range.start..body + range.end;
         let source = &text[range.clone()];
         let (found, new) = match link_type {
             LinkType::WikiLink { .. } => {
@@ -420,100 +475,6 @@ fn inline_destination(source: &str, dest: &str) -> Option<Range<usize>> {
     })
 }
 
-/// Convierte Markdown en HTML seguro: el HTML escrito en la nota se muestra como texto y
-/// solo se aceptan enlaces web, de correo o a archivos de la propia bóveda.
-///
-/// La interfaz completa lo que depende de ella usando estos atributos:
-/// `data-node` (abrir nodo, por el apartado `data-section`), `data-new` (crear nodo), `data-url` (abrir web), `data-file`
-/// (abrir o mostrar archivo) y `data-tag` (buscar etiqueta). Las casillas salen en el mismo orden
-/// que cuenta `toggle_task`. `resolve` busca el destino de cada enlace a la bóveda.
-pub fn render(text: &str, resolve: impl Fn(Written<'_>) -> Target) -> String {
-    let mut parser = parse(text);
-    let mut literal = Literal::default();
-    let mut closing = Vec::new();
-    let mut events = Vec::new();
-
-    while let Some(event) = parser.next() {
-        // Las imágenes se leen enteras más abajo, así que no cuentan.
-        let is_image = matches!(event, Event::Start(Tag::Image { .. }));
-        if !is_image
-            && !literal.follow(&event)
-            && let Event::Text(text) = &event
-        {
-            push_text(&mut events, text);
-            continue;
-        }
-        events.push(match event {
-            Event::Start(Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            }) => {
-                let (open, close) = match link_type {
-                    LinkType::WikiLink { .. } => wiki_link(&dest_url, &resolve),
-                    LinkType::Email => url_link(&format!("mailto:{dest_url}")),
-                    _ if is_web(&dest_url) => url_link(&dest_url),
-                    _ if dest_url.starts_with('#') => section_link(&dest_url, &resolve),
-                    _ => match resolve(Written::File(&dest_url)) {
-                        Target::Node(id) => node_link(id, &dest_url),
-                        Target::File(path) => file_link(&path),
-                        Target::Missing => ("<span>".into(), "</span>"),
-                    },
-                };
-                closing.push(close);
-                raw(open)
-            }
-            Event::End(TagEnd::Link) => raw(closing.pop().unwrap_or_default().into()),
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url,
-                ..
-            }) => {
-                let alt = escape(&plain_text_until_image_end(&mut parser));
-                raw(match link_type {
-                    LinkType::WikiLink { .. } => match resolve(Written::Wiki(wiki_name(&dest_url)))
-                    {
-                        Target::File(path) => embed(&path, &alt),
-                        _ => {
-                            let (open, close) = wiki_link(&dest_url, &resolve);
-                            format!("{open}{alt}{close}")
-                        }
-                    },
-                    _ if is_web_image(&dest_url) => format!(
-                        r#"<img src="{}" alt="{alt}" loading="lazy" referrerpolicy="no-referrer">"#,
-                        escape(&dest_url)
-                    ),
-                    _ => match resolve(Written::File(&dest_url)) {
-                        Target::File(path) => embed(&path, &alt),
-                        _ => alt,
-                    },
-                })
-            }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                let tag = html.trim();
-                if tag.starts_with("<!--") {
-                    Event::Text("".into())
-                } else if ["<br>", "<br/>", "<br />"].contains(&tag) {
-                    Event::HardBreak
-                } else {
-                    Event::Text(html)
-                }
-            }
-            // Como en Obsidian, un salto de línea en el texto es un salto de línea al leer.
-            Event::SoftBreak => Event::HardBreak,
-            Event::TaskListMarker(done) => {
-                let checked = if done { " checked" } else { "" };
-                raw(format!(r#"<input type="checkbox"{checked}> "#))
-            }
-            other => other,
-        });
-    }
-
-    let mut output = String::with_capacity(text.len() * 3 / 2);
-    html::push_html(&mut output, events.into_iter());
-    output
-}
-
 /// Una casilla `- [ ]`.
 pub struct Task {
     pub done: bool,
@@ -529,15 +490,12 @@ pub fn tasks(text: &str) -> Vec<Task> {
     if !["[ ]", "[x]", "[X]"].iter().any(|mark| text.contains(mark)) {
         return Vec::new();
     }
-    let (_, body) = split(text);
-    Parser::new_ext(&text[body..], OPTIONS)
-        .into_offset_iter()
+    read(&visible(text))
         .filter_map(|(event, range)| {
             let Event::TaskListMarker(done) = event else {
                 return None;
             };
-            let start = body + range.start;
-            let open = start + text[start..].find('[')? + 1;
+            let open = range.start + text[range.start..].find('[')? + 1;
             let close = open + text[open..].find(']')?;
             let end = text[close..].find('\n').map_or(text.len(), |at| close + at);
             let written = text[close + 1..end].trim();
@@ -558,35 +516,8 @@ pub fn toggle_task(text: &str, index: usize) -> Option<String> {
     Some([&text[..mark.start], new, &text[mark.end..]].concat())
 }
 
-/// Añade un texto con sus etiquetas y direcciones web convertidas en enlaces.
-fn push_text(events: &mut Vec<Event<'_>>, text: &str) {
-    let mut links: Vec<(Range<usize>, String)> = tags::find(text)
-        .into_iter()
-        .map(|(range, tag)| {
-            let open = format!(r##"<a href="#" class="tag" data-tag="{tag}">"##);
-            (range, open)
-        })
-        .chain(find_urls(text).map(|range| (range.clone(), url_link(&text[range]).0)))
-        .collect();
-    links.sort_by_key(|(range, _)| range.start);
-
-    let mut copied = 0;
-    for (range, open) in links {
-        // Lo que parece una etiqueta dentro de una dirección es parte de ella.
-        if range.start < copied {
-            continue;
-        }
-        events.push(Event::Text(text[copied..range.start].to_owned().into()));
-        events.push(raw(open));
-        events.push(Event::Text(text[range.clone()].to_owned().into()));
-        events.push(raw("</a>".into()));
-        copied = range.end;
-    }
-    events.push(Event::Text(text[copied..].to_owned().into()));
-}
-
 /// Direcciones web escritas tal cual, sin la puntuación con la que acaba la frase.
-fn find_urls(text: &str) -> impl Iterator<Item = Range<usize>> {
+pub fn find_urls(text: &str) -> impl Iterator<Item = Range<usize>> {
     let mut end = 0;
     text.match_indices("http").filter_map(move |(start, _)| {
         let rest = &text[start..];
@@ -612,146 +543,10 @@ fn find_urls(text: &str) -> impl Iterator<Item = Range<usize>> {
     })
 }
 
-fn raw(html: String) -> Event<'static> {
-    Event::InlineHtml(html.into())
-}
-
-fn wiki_name(dest: &str) -> &str {
-    let path = dest.split('#').next().unwrap_or_default().trim();
-    path.trim_end_matches('\\')
-}
-
-fn wiki_link(dest: &str, resolve: &impl Fn(Written<'_>) -> Target) -> (String, &'static str) {
-    let name = wiki_name(dest);
-    if name.is_empty() {
-        return section_link(dest, resolve);
-    }
-    match resolve(Written::Wiki(name)) {
-        Target::Node(id) => node_link(id, dest),
-        Target::File(path) => file_link(&path),
-        Target::Missing => (
-            format!(
-                r##"<a href="#" class="node-link missing" data-new="{}">"##,
-                escape(name)
-            ),
-            "</a>",
-        ),
-    }
-}
-
-/// Enlace a un apartado de la propia nota.
-fn section_link(dest: &str, resolve: &impl Fn(Written<'_>) -> Target) -> (String, &'static str) {
-    match resolve(Written::Wiki("")) {
-        Target::Node(id) if dest.contains('#') => node_link(id, dest),
-        _ => ("<span>".into(), "</span>"),
-    }
-}
-
-/// `dest` es el destino como está escrito, del que solo importa el apartado.
-fn node_link(id: i64, dest: &str) -> (String, &'static str) {
-    let section = dest.split_once('#').map_or("", |(_, section)| section);
-    let section = percent_decode_str(section).decode_utf8_lossy();
-    let section = match section.trim().trim_end_matches('\\') {
-        "" => String::new(),
-        section => format!(r#" data-section="{}""#, escape(section)),
-    };
-    (
-        format!(r##"<a href="#" class="node-link" data-node="{id}"{section}>"##),
-        "</a>",
-    )
-}
-
-fn url_link(url: &str) -> (String, &'static str) {
-    let url = escape(url);
-    (
-        format!(r#"<a href="{url}" data-url="{url}" title="{url}">"#),
-        "</a>",
-    )
-}
-
-fn file_link(path: &str) -> (String, &'static str) {
-    (
-        format!(
-            r##"<a href="#" class="file-link" data-file="{}">"##,
-            escape(path)
-        ),
-        "</a>",
-    )
-}
-
-fn embed(path: &str, alt: &str) -> String {
-    if files::is_image(path) {
-        format!(r#"<img data-file="{}" alt="{alt}">"#, escape(path))
-    } else {
-        let (open, close) = file_link(path);
-        format!("{open}{alt}{close}")
-    }
-}
-
-fn plain_text_until_image_end<'a>(events: &mut impl Iterator<Item = Event<'a>>) -> String {
-    let mut text = String::new();
-    let mut depth = 1;
-    for event in events {
-        match event {
-            Event::Start(Tag::Image { .. }) => depth += 1,
-            Event::End(TagEnd::Image) => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) => text.push_str(&t),
-            Event::SoftBreak | Event::HardBreak => text.push(' '),
-            _ => {}
-        }
-    }
-    text
-}
-
-fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
-    prefixes.iter().any(|prefix| {
-        text.get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-    })
-}
-
-fn is_web(url: &str) -> bool {
-    starts_with_any(url, &["http://", "https://", "mailto:"])
-}
-
-fn is_web_image(url: &str) -> bool {
-    starts_with_any(url, &["https://", "data:image/"])
-}
-
-fn escape(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            _ => escaped.push(c),
-        }
-    }
-    escaped
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn html(text: &str) -> String {
-        render(text, |link| match link {
-            Written::Wiki("") => Target::Node(1),
-            Written::Wiki("Idea") | Written::File("sub/Idea.md" | "sub/Idea.md#a%20b") => {
-                Target::Node(7)
-            }
-            Written::Wiki("foto.png") => Target::File("adjuntos/foto.png".into()),
-            Written::Wiki(_) => Target::Missing,
-            Written::File(dest) => files::resolve("", dest).map_or(Target::Missing, Target::File),
-        })
-    }
+    use crate::render::tests::html;
 
     fn names(text: &str) -> Vec<String> {
         mentions(text, "sub")
@@ -823,28 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn links_plain_urls() {
-        let page = html(
-            "Ver https://x.com/a_(b)?q=1#c. (http://y.com/#no), xhttp://no.com https:// `https://no.com` [https://z.com](https://w.com)",
-        );
-        let urls: Vec<&str> = page
-            .split("data-url=\"")
-            .skip(1)
-            .map(|rest| rest.split('"').next().unwrap())
-            .collect();
-        assert_eq!(
-            urls,
-            [
-                "https://x.com/a_(b)?q=1#c",
-                "http://y.com/#no",
-                "https://w.com"
-            ]
-        );
-        assert!(!page.contains("data-tag"), "{page}");
-        assert!(page.contains("c</a>. ("), "{page}");
-    }
-
-    #[test]
     fn lists_headings() {
         let text = "---\na: 1\n---\n# Uno `dos` #tres\n\ntexto\n\n```\n# no\n```\n\n\
                     Con **[[Enlace|alias]]** $x$\n---\n\n> ### Citado\n\n#\n";
@@ -890,6 +663,65 @@ mod tests {
     }
 
     #[test]
+    fn nothing_counts_inside_a_comment() {
+        let text = "---\na: %%\n---\n# Uno %%#no%%\n\n%%\n# No\n\n- [ ] no [[No]] #no\n%%\n\n\
+                    - [ ] sí %%y%% [[Sí]] #sí\n\n## Dos";
+        assert_eq!(names(text), ["sí"]);
+        assert_eq!(
+            mentions(text, "").tags.into_keys().collect::<Vec<_>>(),
+            ["sí"]
+        );
+        let headings: Vec<_> = outline(text)
+            .into_iter()
+            .map(|h| (h.text, h.line))
+            .collect();
+        assert_eq!(headings, [("Uno".to_owned(), 4), ("Dos".to_owned(), 14)]);
+        assert_eq!(tasks(text).len(), 1);
+        assert_eq!(
+            toggle_task(text, 0).unwrap(),
+            text.replace("[ ] sí", "[x] sí")
+        );
+        let (range, _) = written_links(text, "").remove(0);
+        assert_eq!(&text[range], "[[Sí]]");
+        let done = rewrite(text, |_| Some("N".into()));
+        assert_eq!(done.text.unwrap(), text.replace("[[Sí]]", "[[N]]"));
+        let free: Vec<&str> = plain(text)
+            .into_iter()
+            .map(|run| &text[run.range])
+            .collect();
+        assert_eq!(free.concat(), "Uno sí %  Dos");
+    }
+
+    #[test]
+    fn the_kind_of_a_callout_is_not_plain_text() {
+        let free = |text: &str| -> String {
+            plain(text)
+                .into_iter()
+                .map(|run| &text[run.range])
+                .collect()
+        };
+        assert_eq!(
+            free("> [!nota]- una nota\n> > [!tip]\n> > otra"),
+            "una notaotra"
+        );
+        assert_eq!(free("> a\n> [!nota]\n\n[!nota]"), "a[!nota][!nota]");
+    }
+
+    #[test]
+    fn cuts_sections() {
+        let text = "---\na: 1\n---\nx\n# Uno\n1\n## Dos\n2\n### Tres\n3\n## Cuatro\n4\n# Cinco\n5";
+        for (name, expected) in [
+            ("uno", "# Uno\n1\n## Dos\n2\n### Tres\n3\n## Cuatro\n4\n"),
+            ("uno#dos", "## Dos\n2\n### Tres\n3\n"),
+            ("Tres", "### Tres\n3\n"),
+            ("cinco", "# Cinco\n5"),
+        ] {
+            assert_eq!(section(text, name), Some(expected), "{name}");
+        }
+        assert_eq!(section(text, "Seis"), None);
+    }
+
+    #[test]
     fn rewrites_only_the_destination() {
         let text = "[[Idea]], [[idea|alias]], [[sub/Idea#Parte]], ![[Idea]], `[[Idea]]`, [[Ideas]], \
                     [Idea](Idea.md), [x [y]](<Idea.md> \"Idea.md\"), [![m](m.png)](Idea.md#Parte), [[Ñ]]\n\n\
@@ -928,36 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn renders_node_links() {
-        let out = html("[[Idea]] [[a/Nueva#x|por crear]] [texto](sub/Idea.md)");
-        for expected in [
-            r##"<a href="#" class="node-link" data-node="7">Idea</a>"##,
-            r##"<a href="#" class="node-link missing" data-new="a/Nueva">por crear</a>"##,
-            r##"<a href="#" class="node-link" data-node="7">texto</a>"##,
-        ] {
-            assert!(out.contains(expected), "{expected}: {out}");
-        }
-    }
-
-    #[test]
-    fn renders_attachments() {
-        let out = html(
-            "![Mi foto](adjuntos/mi%20foto.png) ![[foto.png]] [Informe](adjuntos/informe.pdf)",
-        );
-        assert!(out.contains(r#"<img data-file="adjuntos/mi foto.png" alt="Mi foto">"#));
-        assert!(out.contains(r#"<img data-file="adjuntos/foto.png""#));
-        assert!(out.contains(r#"data-file="adjuntos/informe.pdf">Informe</a>"#));
-    }
-
-    #[test]
-    fn renders_latex_for_katex() {
-        let out = html("La fórmula $a_1 < b$ y\n\n$$\n\\frac{1}{2}\n$$");
-        assert!(out.contains(r#"<span class="math math-inline">a_1 &lt; b</span>"#));
-        assert!(out.contains(r#"<span class="math math-display">"#));
-        assert!(out.contains(r"\frac{1}{2}"));
-    }
-
-    #[test]
     fn links_to_sections() {
         let out = html(
             "[[Idea#Uno]] [[Idea#Uno#Dos|x]] [[#Aquí \"]] [a](#aqu%C3%AD) [b](sub/Idea.md#a%20b) [[Idea]] [c](#)",
@@ -987,25 +789,5 @@ mod tests {
             (found("^bloque"), found(""), found("##")),
             (None, None, None)
         );
-    }
-
-    #[test]
-    fn neutralizes_dangerous_content() {
-        let out = html(
-            "<script>alert(1)</script> <img src=x onerror=alert(1)>\n\n\
-             [a](javascript:alert(1)) [b](file:///C:/Windows/notepad.exe) [c](../../secreto.txt) \
-             [d](C:/Windows/notepad.exe) ![e](javascript:alert(1)) [[\"><script>x]]\n\n\
-             <div onclick=\"x()\">hola</div>",
-        );
-        for bad in [
-            "<script",
-            "<img",
-            "<div",
-            "javascript:",
-            "data-file",
-            "href=\"file",
-        ] {
-            assert!(!out.contains(bad), "no debería contener {bad}: {out}");
-        }
     }
 }
