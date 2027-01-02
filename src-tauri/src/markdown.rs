@@ -104,6 +104,7 @@ pub fn parse(visible: &str) -> impl Iterator<Item = Event<'_>> {
 
 /// Lo que se guarda de una nota para buscarla y relacionarla. Enlaces, etiquetas y alias, sin
 /// repetir.
+#[derive(Default)]
 pub struct Mentions {
     /// Enlaces a nodos o archivos.
     pub links: BTreeSet<Link>,

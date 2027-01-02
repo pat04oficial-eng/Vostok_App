@@ -7,6 +7,9 @@ const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" })
 export const compare = (a: string, b: string) => collator.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 
 export const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+export const isCanvas = (path: string) => /\.canvas$/i.test(path);
+/** Cómo se escribe su nombre en un enlace: los lienzos llevan su extensión. */
+export const linkNameOf = ({ title, path }: VaultNode) => (isCanvas(path) ? nameOf(path) : title);
 export const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 export const isInside = (path: string, folder: string) => folder === "" || path.startsWith(`${folder}/`);
 

@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { Picker } from "../ui/Picker";
 import type { VaultNode } from "./api";
-import { compare, isInside, parentOf, score, searchable } from "./tree";
+import { compare, isCanvas, isInside, parentOf, score, searchable } from "./tree";
 
 type Props = {
   nodes: VaultNode[];
@@ -14,7 +14,7 @@ type Props = {
 /** Las notas de la carpeta de plantillas. Sin carpeta, ninguna. */
 export const templatesIn = (nodes: VaultNode[], folder: string) =>
   nodes
-    .filter(({ path }) => folder && isInside(path.toLowerCase(), folder.toLowerCase()))
+    .filter(({ path }) => folder && !isCanvas(path) && isInside(path.toLowerCase(), folder.toLowerCase()))
     .sort((a, b) => compare(a.path, b.path));
 
 export function TemplatePicker({ nodes, folder, onChoose, onClose }: Props) {

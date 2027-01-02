@@ -21,6 +21,7 @@ import {
 import type { NodeDocument } from "./document";
 import { headingPlace } from "./page";
 import { HitList } from "./SearchResults";
+import { isCanvas } from "./tree";
 
 const NeighborMap = lazy(() => import("./NeighborMap"));
 
@@ -53,9 +54,11 @@ export function DetailsPanel(props: Props) {
   const [context, setContext] = useState<Context | null>(null);
   const [mentions, setMentions] = useState<Unlinked | null>(null);
   const [linking, setLinking] = useState(false);
+  const isNote = !isCanvas(node.path);
   const showsMentions = !closed.includes("mentions");
 
   useEffect(() => {
+    if (!isNote) return;
     let current = true;
     const update = (next: Heading[]) =>
       current && setHeadings((now) => (JSON.stringify(now) === JSON.stringify(next) ? now : next));
@@ -118,17 +121,16 @@ export function DetailsPanel(props: Props) {
 
   return (
     <aside className="details" aria-label="Detalles">
-      {section(
-        "outline",
-        "Esquema",
-        headings && <Outline headings={headings} node={node} onOpen={onOpen} />,
-      )}
+      {isNote &&
+        section("outline", "Esquema", headings && <Outline headings={headings} node={node} onOpen={onOpen} />)}
       {section(
         "backlinks",
         context ? `Enlazado desde (${context.backlinkCount})` : "Enlazado desde",
         context && (
           <div className="results">
-            {context.backlinkCount === 0 && <p className="hint">Ninguna nota enlaza esta.</p>}
+            {context.backlinkCount === 0 && (
+              <p className="hint">{isNote ? "Ninguna nota enlaza esta." : "Ninguna nota enlaza este lienzo."}</p>
+            )}
             <HitList hits={context.backlinks} onOpen={openHit} />
             {context.backlinkCount > context.backlinks.length && (
               <p className="hint">Se muestran las primeras {context.backlinks.length}.</p>
@@ -146,8 +148,8 @@ export function DetailsPanel(props: Props) {
             {mentions.hits.length === 0 && (
               <p className="hint">
                 {mentions.more
-                  ? "La nombran demasiadas notas para revisarlas todas. Las primeras ya la enlazan."
-                  : "Ninguna nota la nombra sin enlazarla."}
+                  ? "Demasiadas notas usan este nombre para revisarlas todas. Las primeras ya lo enlazan."
+                  : "Ninguna nota usa este nombre sin enlazarlo."}
               </p>
             )}
             <HitList

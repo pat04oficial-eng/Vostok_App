@@ -1,5 +1,6 @@
 mod auth;
 mod callouts;
+mod canvas;
 mod comments;
 mod context;
 mod db;
@@ -58,6 +59,7 @@ pub fn run() {
             nodes::render_node,
             nodes::render_parts,
             nodes::toggle_task,
+            canvas::render_cards,
             nodes::attach_files,
             nodes::paste_image,
             nodes::open_attachment,

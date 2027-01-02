@@ -1,6 +1,6 @@
 import { useEffect, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { searchNodes, type Found, type Fragment, type Hit, type Part } from "./api";
-import { parentOf } from "./tree";
+import { isCanvas, parentOf } from "./tree";
 
 type Props = {
   vaultId: number;
@@ -59,6 +59,7 @@ export function HitList({ hits, currentId, onOpen, action }: HitListProps) {
         <span>
           <Marked parts={hit.title} />
         </span>
+        {isCanvas(hit.path) && <small className="badge">lienzo</small>}
         <small>{parentOf(hit.path)}</small>
       </button>
       {hit.fragments.map((fragment) => (

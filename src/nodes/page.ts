@@ -40,12 +40,16 @@ export const inNewTab = (event: { button: number; ctrlKey: boolean; metaKey: boo
 /** Lo que se ve de otras notas dentro de esta. */
 export const isEmbedded = (element: Element) => element.closest(".embed") !== null;
 
+/** Ruta completa de un archivo de la bóveda. */
+export function localFile(vaultPath: string, path: string) {
+  const separator = vaultPath.includes("\\") ? "\\" : "/";
+  return [vaultPath, ...path.split("/")].join(separator);
+}
+
 /** Añade lo que Rust no puede generar: rutas de las imágenes locales, fórmulas e iconos. */
 export function complete(page: HTMLElement, vaultPath: string) {
-  const separator = vaultPath.includes("\\") ? "\\" : "/";
   for (const image of page.querySelectorAll<HTMLImageElement>("img[data-file]")) {
-    const file = image.dataset.file!.split("/").join(separator);
-    image.src = convertFileSrc(`${vaultPath}${separator}${file}`);
+    image.src = convertFileSrc(localFile(vaultPath, image.dataset.file!));
   }
   for (const formula of page.querySelectorAll<HTMLElement>(".math")) {
     renderMath(formula, formula.textContent ?? "", formula.classList.contains("math-display"));

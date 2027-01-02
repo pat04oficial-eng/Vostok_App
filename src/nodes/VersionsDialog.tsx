@@ -9,6 +9,7 @@ import {
   type Version,
 } from "./api";
 import type { NodeDocument } from "./document";
+import { isCanvas } from "./tree";
 
 type Props = {
   vaultId: number;
@@ -97,13 +98,16 @@ export function VersionsDialog({ vaultId, node, document: doc, onClose, onError 
     list.current!.querySelectorAll("button")[next].focus();
   }
 
+  // De un lienzo se compara lo que dicen sus tarjetas, pero también pueden haberse movido.
+  const isNote = !isCanvas(node.path);
   const changed = compared?.lines.some(({ kind }) => kind === "added" || kind === "removed");
+  const restorable = changed || (!isNote && compared !== null && compared.text !== doc.getText());
 
   return (
     <dialog ref={dialog} className="versions" aria-labelledby="versions-title" onClose={onClose}>
       <header>
         <h2 id="versions-title">Versiones de «{node.title}»</h2>
-        {version && (
+        {version && isNote && (
           <div className="segmented" role="group" aria-label="Ver">
             <button type="button" aria-pressed={!whole} onClick={() => setWhole(false)}>
               Cambios
@@ -141,12 +145,20 @@ export function VersionsDialog({ vaultId, node, document: doc, onClose, onError 
           </div>
           <div className="versions-text" tabIndex={0} aria-label="Contenido de la versión">
             {compared && whole && <pre>{compared.text}</pre>}
-            {compared && !whole && !changed && <p className="hint">Es igual que la nota actual.</p>}
+            {compared && !whole && !changed && (
+              <p className="hint">
+                {restorable
+                  ? "Las tarjetas dicen lo mismo, pero cambió algo más: su sitio, su color, un archivo o una conexión."
+                  : isNote
+                    ? "Es igual que la nota actual."
+                    : "Es igual que el lienzo actual."}
+              </p>
+            )}
             {compared && !whole && changed && (
               <>
                 <p className="hint legend">
                   <span className="removed">− Estaba en esta versión</span>
-                  <span className="added">+ Está en la nota actual</span>
+                  <span className="added">{isNote ? "+ Está en la nota actual" : "+ Está en el lienzo actual"}</span>
                 </p>
                 {compared.lines.map((line, i) => (
                   <Line key={i} line={line} />
@@ -166,7 +178,7 @@ export function VersionsDialog({ vaultId, node, document: doc, onClose, onError 
           <button
             type="button"
             className="primary"
-            disabled={!compared || !changed || restoring}
+            disabled={!restorable || restoring}
             onClick={() => void restore()}
           >
             Restaurar esta versión

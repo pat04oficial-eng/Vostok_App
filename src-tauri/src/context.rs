@@ -73,7 +73,7 @@ pub async fn linked_outline(
         else {
             return Ok(Vec::new());
         };
-        let text = vault.text_to_index(&vault.node(id)?.path);
+        let text = vault.searchable_text(&vault.node(id)?.path);
         Ok(markdown::outline(&text))
     })
     .await
@@ -101,10 +101,10 @@ impl Workspace {
         let (graph, neighbor_count) = self.neighbors(id, &sources)?;
 
         sources.truncate(MAX_BACKLINKS);
-        let name = key(&self.node(id)?.title);
+        let name = key(files::link_name(&self.node(id)?.path));
         let places = &self.places([name.as_str()])?[&name];
         let fragments = in_parallel(&sources, |source| {
-            let text = self.text_to_index(&source.path);
+            let text = self.searchable_text(&source.path);
             let folder = files::parent(&source.path);
             let found = markdown::written_links(&text, folder)
                 .into_iter()

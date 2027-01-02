@@ -1,10 +1,10 @@
-import type { PointerEvent } from "react";
-
 type Handlers = {
-  onMove: (x: number, y: number) => void;
+  onMove: (x: number, y: number, event: PointerEvent) => void;
   onDrop: (x: number, y: number) => void;
   /** Siempre que había empezado, también si se canceló. Llega antes que `onDrop`. */
   onEnd: () => void;
+  /** Se soltó sin haber llegado a arrastrar. */
+  onClick?: () => void;
 };
 
 const DRAG_DISTANCE = 5;
@@ -13,13 +13,14 @@ const DRAG_DISTANCE = 5;
  * Arrastre con el puntero. Empieza tras mover unos píxeles, para no estorbar a los clics.
  * Escape o salir de la ventana lo cancelan. Devuelve la función que lo cancela.
  */
-export function trackDrag(down: PointerEvent, { onMove, onDrop, onEnd }: Handlers) {
+export function trackDrag(down: { clientX: number; clientY: number }, { onMove, onDrop, onEnd, onClick }: Handlers) {
   let moving = false;
 
-  const onPointerMove = ({ clientX: x, clientY: y }: globalThis.PointerEvent) => {
+  const onPointerMove = (event: PointerEvent) => {
+    const { clientX: x, clientY: y } = event;
     if (!moving && Math.hypot(x - down.clientX, y - down.clientY) < DRAG_DISTANCE) return;
     moving = true;
-    onMove(x, y);
+    onMove(x, y, event);
   };
   const cancel = () => {
     window.removeEventListener("pointermove", onPointerMove);
@@ -30,10 +31,10 @@ export function trackDrag(down: PointerEvent, { onMove, onDrop, onEnd }: Handler
     if (moving) onEnd();
     moving = false;
   };
-  const onPointerUp = ({ clientX: x, clientY: y }: globalThis.PointerEvent) => {
+  const onPointerUp = ({ clientX: x, clientY: y }: PointerEvent) => {
     const dropped = moving;
     cancel();
-    if (!dropped) return;
+    if (!dropped) return onClick?.();
     // Soltar también cuenta como clic en lo que haya debajo.
     const ignore = (click: Event) => click.stopPropagation();
     window.addEventListener("click", ignore, true);

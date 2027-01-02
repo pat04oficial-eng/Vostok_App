@@ -36,6 +36,9 @@ import {
   type VaultNode,
 } from "./api";
 import { CalloutPicker } from "./CalloutPicker";
+import type { CanvasActions } from "./canvas/CanvasView";
+import { EMPTY, serialize } from "./canvas/model";
+import type { View as CanvasArea } from "./canvas/paint";
 import { CommandPalette } from "./CommandPalette";
 import { commandFor, type Command } from "./commands";
 import { dailyPath, fillTemplate, nearbyDaily, NOTE_SETTINGS } from "./daily";
@@ -61,7 +64,9 @@ import {
   buildTree,
   compare,
   folderKey,
+  isCanvas,
   isInside,
+  linkNameOf,
   nameOf,
   nodeKey,
   parentOf,
@@ -71,6 +76,7 @@ import {
 } from "./tree";
 
 const GraphView = lazy(() => import("./GraphView"));
+const CanvasView = lazy(() => import("./canvas/CanvasView"));
 
 type Props = {
   vault: Vault;
@@ -84,7 +90,7 @@ type Props = {
 type Question = { confirm: string; onConfirm: () => void; body: ReactNode };
 
 /** Lo que recuerda una pestaña de cada cosa que mostró. */
-type TabMemory = NodeMemory & { map?: MapMemory };
+type TabMemory = NodeMemory & { map?: MapMemory; canvas?: CanvasArea };
 
 const SAVE_STATE_MS = 400;
 const REOPENABLE = 20;
@@ -143,6 +149,8 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
   const memory = useRef(new Map<string, TabMemory>());
   /** Lo que sabe hacer la nota del panel en uso. */
   const nodeActions = useRef<NodeActions>(null);
+  /** Lo que sabe hacer el lienzo del panel en uso. */
+  const canvasActions = useRef<CanvasActions>(null);
   const openingToday = useRef(false);
   const closed = useRef<Tab[]>([]);
   const opening = useRef(0);
@@ -309,7 +317,7 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
     try {
       const doc = await documents.load(nodeId);
       let fragment = typeof place === "string" ? undefined : place;
-      if (typeof place === "string") {
+      if (typeof place === "string" && !isCanvas(path ?? "")) {
         const found = await findSection(vault.id, doc.getText(), place);
         if (found) fragment = headingPlace(found[1].line, found[0]);
       }
@@ -441,10 +449,12 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
     else addTab(tabs.newTab(view, active.mode));
   }
 
-  async function create(folder: string, title: string | null, content = "") {
+  const createCanvas = (folder: string, title: string | null) => create(folder, title, serialize(EMPTY), true);
+
+  async function create(folder: string, title: string | null, content = "", canvas = false) {
     setMessage(null);
     try {
-      const created = await createNode(vault.id, folder, title, content);
+      const created = await createNode(vault.id, folder, title, content, canvas);
       await refresh();
       setQuery("");
       setNewId(title === null ? created.id : null);
@@ -504,7 +514,8 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
   function createFromLink(link: string, from: VaultNode) {
     const path = link.replace(/\.md$/i, "");
     const folder = path.includes("/") ? parentOf(path).replace(/^\//, "") : parentOf(from.path);
-    void create(folder, nameOf(path));
+    if (isCanvas(path)) void createCanvas(folder, nameOf(path).replace(/\.canvas$/i, ""));
+    else void create(folder, nameOf(path));
   }
 
   async function addFolder(parent: string) {
@@ -661,6 +672,7 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
       ? [{ label: "Abrir en una pestaña nueva", action: () => void open(row.node!.id, true) }]
       : [
           { label: "Nuevo nodo", action: () => void create(row?.folder ?? "", null) },
+          { label: "Nuevo lienzo", action: () => void createCanvas(row?.folder ?? "", null) },
           { label: "Nueva carpeta", action: () => void addFolder(row?.folder ?? "") },
         ]),
     ...(row
@@ -687,6 +699,9 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
     const others = group.tabs.filter(({ id }) => id !== current.id);
     const node = nodeIn(current) === undefined ? undefined : currentNode;
     const actions = nodeActions.current;
+    const canvas = canvasActions.current;
+    const shown = actions ?? canvas;
+    const [it, ofIt] = canvas ? ["el lienzo", "del lienzo"] : ["la nota", "de la nota"];
     const now = () => new Date();
     const setMode = (mode: Mode) => update((layout) => tabs.setMode(layout, current.id, mode));
     const step = (by: number) => {
@@ -696,6 +711,7 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
     return [
       { id: "open", name: "Abrir una nota…", keys: "Ctrl+O", run: () => setDialog("notes") },
       { id: "new", name: "Nuevo nodo", keys: "Ctrl+N", run: () => void create(activeFolder, null) },
+      { id: "new-canvas", name: "Nuevo lienzo", run: () => void createCanvas(activeFolder, null) },
       { id: "new-folder", name: "Nueva carpeta", run: () => void addFolder(activeFolder) },
       { id: "daily", name: "Nota de hoy", keys: "Ctrl+Mayús+H", run: () => void openToday() },
       { id: "daily-previous", name: "Nota diaria anterior", run: () => openNearbyDaily(-1) },
@@ -718,19 +734,34 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
       ...(node && actions && current.mode === "edit"
         ? [{ id: "property", name: "Añadir propiedad", run: actions.addProperty }]
         : []),
+      ...(node && canvas
+        ? [
+            { id: "canvas-text", name: "Añadir una tarjeta de texto", run: canvas.addText },
+            { id: "canvas-note", name: "Añadir una nota al lienzo…", run: canvas.addNote },
+            { id: "canvas-files", name: "Añadir imágenes o archivos al lienzo…", run: canvas.addFiles },
+            { id: "canvas-group", name: "Agrupar lo elegido en el lienzo", run: canvas.group },
+            { id: "canvas-fit", name: "Ver todo el lienzo", run: canvas.fit },
+            { id: "canvas-undo", name: "Deshacer en el lienzo", run: canvas.undo },
+            { id: "canvas-redo", name: "Rehacer en el lienzo", run: canvas.redo },
+          ]
+        : []),
       ...(node && actions
         ? [
             { id: "edit", name: "Ver la nota para editarla", run: () => setMode("edit") },
             { id: "source", name: "Ver el código de la nota", run: () => setMode("source") },
             { id: "read", name: "Ver la nota para leerla", run: () => setMode("read") },
-            { id: "versions", name: "Versiones anteriores de la nota", run: actions.showVersions },
-            { id: "rename", name: "Cambiar el nombre de la nota", run: actions.rename },
+          ]
+        : []),
+      ...(node && shown
+        ? [
+            { id: "versions", name: `Versiones anteriores ${ofIt}`, run: shown.showVersions },
+            { id: "rename", name: `Cambiar el nombre ${ofIt}`, run: shown.rename },
             {
               id: "move",
-              name: "Mover la nota a…",
+              name: `Mover ${it} a…`,
               run: () => askWhereToMove({ key: nodeKey(node.id), depth: 0, folder: parentOf(node.path), node }),
             },
-            { id: "delete", name: "Eliminar la nota", run: () => askToDeleteNode(node) },
+            { id: "delete", name: `Eliminar ${it}`, run: () => askToDeleteNode(node) },
           ]
         : []),
       {
@@ -892,30 +923,56 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
         )
       );
     }
+    const shared = {
+      vault,
+      node,
+      memory: memoryOf(tab),
+      revision,
+      suggestions,
+      tags: knownTags,
+      isNew: newId === node.id,
+      autoFocus: focused,
+      target: focused && target?.nodeId === node.id ? target.fragment : null,
+      onRevealed: () => setTarget(null),
+      onRename: (title: string) => renameOpenNode(node.id, title),
+      onDelete: () => askToDeleteNode(node),
+    };
+    const linkActions = {
+      onOpen: (id: number, newTab: boolean, section?: string) =>
+        void open(id, newTab, nodesById.get(id)?.path, section),
+      onCreate: (path: string) => createFromLink(path, node),
+      onTag: searchTag,
+      onError: fail,
+    };
+    if (isCanvas(node.path)) {
+      return (
+        <Loaded key={`${tab.id}/${node.id}`} documents={documents} nodeId={node.id} onError={fail}>
+          {(doc) => (
+            <Suspense>
+              <CanvasView
+                {...shared}
+                ref={focused ? canvasActions : undefined}
+                document={doc}
+                nodes={nodes ?? []}
+                aliases={aliases}
+                recent={recent}
+                linkActions={linkActions}
+              />
+            </Suspense>
+          )}
+        </Loaded>
+      );
+    }
     return (
       <Loaded key={`${tab.id}/${node.id}`} documents={documents} nodeId={node.id} onError={fail}>
         {(doc) => (
           <NodeView
+            {...shared}
             ref={focused ? nodeActions : undefined}
-            vault={vault}
-            node={node}
             document={doc}
-            memory={memoryOf(tab)}
-            revision={revision}
-            suggestions={suggestions}
-            tags={knownTags}
             mode={mode}
-            isNew={newId === node.id}
-            autoFocus={focused}
-            target={focused && target?.nodeId === node.id ? target.fragment : null}
-            onRevealed={() => setTarget(null)}
             onModeChange={(mode) => update((layout) => tabs.setMode(layout, tab.id, mode))}
-            onOpen={(id, newTab, section) => void open(id, newTab, undefined, section)}
-            onCreate={(path) => createFromLink(path, node)}
-            onTag={searchTag}
-            onRename={(title) => renameOpenNode(node.id, title)}
-            onDelete={() => askToDeleteNode(node)}
-            onError={fail}
+            linkActions={linkActions}
           />
         )}
       </Loaded>
@@ -967,8 +1024,16 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
         )}
       <aside className="sidebar" hidden={sidebarHidden}>
         <div className="sidebar-tools">
-          <button type="button" className="primary" onClick={() => void create(activeFolder, null)}>
-            Nuevo nodo
+          <button
+            type="button"
+            className="icon-button primary"
+            title="Nuevo nodo"
+            aria-label="Nuevo nodo"
+            onClick={() => void create(activeFolder, null)}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
           </button>
           <button
             type="button"
@@ -979,6 +1044,17 @@ export default function Workspace({ vault, toolbar, leaveRef, onChangeVault }: P
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M3 19V5h6l2 3h10v11zM12 11v5M9.5 13.5h5" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            title="Nuevo lienzo"
+            aria-label="Nuevo lienzo"
+            onClick={() => void createCanvas(activeFolder, null)}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3.5 4h8v6h-8zM12.5 14h8v6h-8zM7.5 10v7h5" />
             </svg>
           </button>
           <button
@@ -1166,12 +1242,14 @@ function Loaded({ documents, nodeId, onError, children }: LoadedProps) {
 /** Lo que se ofrece al escribir `[[`. Si el nombre se repite, el enlace lleva también la ruta. */
 function suggest(nodes: VaultNode[], aliases: Alias[]): Suggestion[] {
   const count = new Map<string, number>();
-  for (const { title } of nodes) count.set(title.toLowerCase(), (count.get(title.toLowerCase()) ?? 0) + 1);
+  const names = new Map(nodes.map((node) => [node, linkNameOf(node)]));
+  for (const name of names.values()) count.set(name.toLowerCase(), (count.get(name.toLowerCase()) ?? 0) + 1);
   const byId = new Map(
-    nodes.map(({ id, title, path }) => {
+    [...names].map(([{ id, title, path }, name]) => {
       const folder = parentOf(path);
-      const repeated = count.get(title.toLowerCase())! > 1;
-      return [id, { title, detail: folder, insert: repeated ? `${folder}/${title}` : title }];
+      const repeated = count.get(name.toLowerCase())! > 1;
+      const detail = isCanvas(path) ? ["lienzo", folder].filter(Boolean).join(" · ") : folder;
+      return [id, { title, detail, insert: repeated ? `${folder}/${name}` : name }];
     }),
   );
   const named = aliases.flatMap(([id, alias]) => {

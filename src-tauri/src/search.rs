@@ -81,7 +81,7 @@ impl Workspace {
         nodes.truncate(MAX_HITS);
 
         let fragments = in_parallel(&nodes, |node| {
-            let text = self.text_to_index(&node.path);
+            let text = self.searchable_text(&node.path);
             fragments(&text, query.find(&text), query.max_fragments())
         });
         let hits = nodes
@@ -188,7 +188,10 @@ impl Filter {
         match self {
             Self::Path(part) => {
                 values.push(part.clone().into());
-                "instr(fold(substr(n.path, 1, length(n.path) - 3)), ?) > 0".into()
+                // La extensión solo cuenta en los lienzos: con ella se buscan todos.
+                "instr(fold(CASE WHEN n.path LIKE '%.md' THEN substr(n.path, 1, length(n.path) - 3)
+                     ELSE n.path END), ?) > 0"
+                    .into()
             }
             Self::Title(part) => {
                 values.push(part.clone().into());
@@ -632,6 +635,23 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn finds_canvases_by_what_their_cards_say() {
+        let (vault, dir) = vault("buscar-lienzos");
+        let canvas = r#"{"nodes":[{"id":"1","type":"group","label":"Ruta"},{"id":"2","type":"text","text":"uno\nvisitar el museo"}]}"#;
+        put(&dir, "Plan.canvas", canvas);
+        put(&dir, "Museo.md", "");
+        vault.sync().unwrap();
+        let found = |query: &str| vault.search(query).unwrap().unwrap().hits;
+        let hits = found("visitar");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "Plan.canvas");
+        assert_eq!(hits[0].fragments[0].line, 3);
+        assert!(found("nodes").is_empty(), "el formato no cuenta");
+        assert_eq!(found("ruta:.canvas").len(), 1);
+        assert_eq!(found("ruta:museo").len(), 1);
     }
 
     #[test]

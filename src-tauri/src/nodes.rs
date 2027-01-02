@@ -1,5 +1,5 @@
-//! Nodos de una bóveda. El archivo `.md` es siempre la fuente de verdad; la base de datos
-//! guarda su ruta y sus enlaces para listar, buscar y dibujar el mapa sin releer el disco.
+//! Nodos de una bóveda: las notas y los lienzos. Su archivo es siempre la fuente de verdad; la base
+//! de datos guarda su ruta y sus enlaces para listar, buscar y dibujar el mapa sin releer el disco.
 
 use std::{
     borrow::Cow,
@@ -22,6 +22,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::{
     auth::Session,
+    canvas,
     db::Db,
     error::AppError,
     files,
@@ -31,13 +32,13 @@ use crate::{
     vaults,
 };
 
-/// Por encima de este tamaño un `.md` se puede abrir, pero no se busca nada en él.
+/// Por encima de este tamaño un archivo se puede abrir, pero no se busca nada en él.
 pub const MAX_INDEXED_BYTES: u64 = 5 * 1024 * 1024;
 /// Archivos que se leen de una vez: así una bóveda enorme no tiene que caber en memoria.
 const INDEX_BATCH: usize = 500;
 
 /// Cuánto texto de otras notas se muestra como mucho dentro de una.
-const MAX_EMBEDDED_BYTES: usize = 512 * 1024;
+pub const MAX_EMBEDDED_BYTES: usize = 512 * 1024;
 /// Lo que cuenta cada una por lo menos: leer mil notas cortas también tarda.
 const MIN_EMBEDDED_BYTES: usize = 1024;
 /// Notas incrustadas unas dentro de otras.
@@ -91,6 +92,14 @@ pub enum SaveResult {
     },
     /// El archivo cambió fuera de Vostok desde que se abrió: no se ha escrito nada.
     Conflict,
+}
+
+/// Un archivo que se acaba de copiar en la bóveda.
+#[derive(Debug, Serialize)]
+pub struct Attached {
+    pub path: String,
+    /// Lo que hay que escribir en la nota para insertarlo.
+    pub markdown: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -159,19 +168,21 @@ pub async fn save_node(
     .await
 }
 
-/// Sin `title` crea "Sin título", "Sin título 2"… Si falta la carpeta, también la crea. Sin
-/// `content` queda vacío.
+/// Crea una nota o, con `canvas`, un lienzo. Sin `title` se llama "Sin título", "Sin título 2"… Si
+/// falta la carpeta, también la crea.
 #[tauri::command]
 pub async fn create_node(
     vault_id: i64,
     folder: String,
     title: Option<String>,
-    content: Option<String>,
+    content: String,
+    canvas: bool,
     db: State<'_, Db>,
     session: State<'_, Session>,
 ) -> Result<Node, AppError> {
     in_vault(db, session, vault_id, move |vault| {
-        vault.create(&folder, title.as_deref(), &content.unwrap_or_default())
+        let extension = if canvas { files::CANVAS } else { "md" };
+        vault.create_file(&folder, title.as_deref(), extension, &content)
     })
     .await
 }
@@ -239,7 +250,7 @@ pub async fn toggle_task(
     .await
 }
 
-/// Pide archivos al usuario, los copia a la bóveda y devuelve el Markdown para insertarlos.
+/// Pide archivos al usuario y los copia a la bóveda.
 #[tauri::command]
 pub async fn attach_files(
     vault_id: i64,
@@ -247,7 +258,7 @@ pub async fn attach_files(
     window: WebviewWindow,
     db: State<'_, Db>,
     session: State<'_, Session>,
-) -> Result<Vec<String>, AppError> {
+) -> Result<Vec<Attached>, AppError> {
     session.require()?;
     let dialog = window
         .dialog()
@@ -278,7 +289,7 @@ pub async fn paste_image(
     request: Request<'_>,
     db: State<'_, Db>,
     session: State<'_, Session>,
-) -> Result<String, AppError> {
+) -> Result<Attached, AppError> {
     let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
     let id = |name: &str| header(name).and_then(|value| value.parse::<i64>().ok());
     let (Some(vault_id), Some(node_id), Some(extension), InvokeBody::Raw(bytes)) = (
@@ -379,14 +390,24 @@ impl Workspace {
         }
         for batch in changed.chunks(INDEX_BATCH) {
             self.store(&in_parallel(batch, |(path, version)| {
-                Indexed::new(path, version, self.text_to_index(path))
+                Indexed::new(path, version, self.small_text(path))
             }))?;
         }
         Ok((folders, any))
     }
 
-    /// Texto de un archivo para buscar en él. Vacío si es enorme o no se puede leer.
-    pub fn text_to_index(&self, path: &str) -> String {
+    /// Lo que se busca en un nodo. De un lienzo, lo que dicen sus tarjetas.
+    pub fn searchable_text(&self, path: &str) -> String {
+        let text = self.small_text(path);
+        if files::is_canvas(path) {
+            canvas::text(&text)
+        } else {
+            text
+        }
+    }
+
+    /// Texto de un archivo. Vacío si es enorme o no se puede leer.
+    pub fn small_text(&self, path: &str) -> String {
         let file = self.root.join(path);
         match fs::metadata(&file) {
             Ok(metadata) if metadata.len() <= MAX_INDEXED_BYTES => fs::read(&file)
@@ -488,12 +509,19 @@ impl Workspace {
         Ok(Indexed::new(path, &version, content.to_owned()))
     }
 
-    fn create(&self, folder: &str, title: Option<&str>, content: &str) -> Result<Node, AppError> {
+    /// `extension` decide qué se crea: una nota o un lienzo.
+    fn create_file(
+        &self,
+        folder: &str,
+        title: Option<&str>,
+        extension: &str,
+        content: &str,
+    ) -> Result<Node, AppError> {
         let _files = lock_files();
         let title = title.map(files::validate_title).transpose()?;
         let folder = self.ensure_folder(folder)?;
         if let Some(title) = title {
-            return self.create_named(&folder, title, content);
+            return self.create_named(&folder, title, extension, content);
         }
         let mut number = 1;
         loop {
@@ -501,15 +529,21 @@ impl Workspace {
                 1 => "Sin título".to_owned(),
                 n => format!("Sin título {n}"),
             };
-            match self.create_named(&folder, &title, content) {
+            match self.create_named(&folder, &title, extension, content) {
                 Err(AppError::NodeExists) => number += 1,
                 result => return result,
             }
         }
     }
 
-    fn create_named(&self, folder: &str, title: &str, content: &str) -> Result<Node, AppError> {
-        let path = files::join(folder, &format!("{title}.md"));
+    fn create_named(
+        &self,
+        folder: &str,
+        title: &str,
+        extension: &str,
+        content: &str,
+    ) -> Result<Node, AppError> {
+        let path = files::join(folder, &format!("{title}.{extension}"));
         let file = self.root.join(&path);
         match File::create_new(&file) {
             Ok(mut created) => {
@@ -606,7 +640,8 @@ impl Workspace {
         for node in &nodes {
             let folder = key(files::parent(&node.path));
             folders.insert(node.id, folder.clone());
-            places.entry(key(&node.title)).or_default().push(Place {
+            let name = key(files::link_name(&node.path));
+            places.entry(name).or_default().push(Place {
                 id: node.id,
                 path: node.path.clone(),
                 folder,
@@ -657,7 +692,7 @@ impl Workspace {
 
     /// Nodos que enlazan a este.
     pub fn backlinks(&self, id: i64) -> Result<Vec<Node>, AppError> {
-        let name = key(&self.node(id)?.title);
+        let name = key(files::link_name(&self.node(id)?.path));
         let places = &self.places([name.as_str()])?[&name];
         let sources: Vec<(Node, Link)> = self.db.with(|conn| {
             conn.prepare(
@@ -702,7 +737,7 @@ impl Workspace {
             .collect())
     }
 
-    fn attach(&self, id: i64, sources: &[PathBuf]) -> Result<Vec<String>, AppError> {
+    fn attach(&self, id: i64, sources: &[PathBuf]) -> Result<Vec<Attached>, AppError> {
         let node = self.node(id)?;
         sources
             .iter()
@@ -712,20 +747,28 @@ impl Workspace {
                     .and_then(|name| name.to_str())
                     .ok_or(AppError::InvalidInput("Ese archivo no se puede insertar."))?;
                 let path = files::attach(&self.root, name, &mut File::open(source)?)?;
-                Ok(files::markdown_for(files::parent(&node.path), &path))
+                Ok(Attached::new(path, &node))
             })
             .collect()
     }
 
-    fn attach_bytes(&self, id: i64, name: &str, mut bytes: &[u8]) -> Result<String, AppError> {
+    fn attach_bytes(&self, id: i64, name: &str, mut bytes: &[u8]) -> Result<Attached, AppError> {
         let node = self.node(id)?;
         let path = files::attach(&self.root, name, &mut bytes)?;
-        Ok(files::markdown_for(files::parent(&node.path), &path))
+        Ok(Attached::new(path, &node))
+    }
+}
+
+impl Attached {
+    /// `node` es donde se inserta.
+    fn new(path: String, node: &Node) -> Self {
+        let markdown = files::markdown_for(files::parent(&node.path), &path);
+        Self { path, markdown }
     }
 }
 
 /// Una nota que se está convirtiendo en HTML.
-struct Page<'a> {
+pub struct Page<'a> {
     vault: &'a Workspace,
     id: i64,
     folder: &'a str,
@@ -739,7 +782,7 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn new(
+    pub fn new(
         vault: &'a Workspace,
         id: i64,
         path: &'a str,
@@ -792,6 +835,9 @@ impl Notes for Page<'_> {
             return full();
         }
         let path = self.vault.node(id).ok()?.path;
+        if files::is_canvas(&path) {
+            return hint("Es un lienzo. Ábrelo para verlo.");
+        }
         let read;
         let text = match self.current {
             Some((current, text)) if current == id => text,
@@ -799,7 +845,7 @@ impl Notes for Page<'_> {
                 if fs::metadata(self.vault.root.join(&path)).ok()?.len() > MAX_INDEXED_BYTES {
                     return hint("Esta nota es demasiado larga para verla aquí.");
                 }
-                read = self.vault.text_to_index(&path);
+                read = self.vault.small_text(&path);
                 &read
             }
         };
@@ -836,11 +882,18 @@ pub struct Indexed {
 }
 
 impl Indexed {
-    pub fn new(path: &str, version: &str, text: String) -> Self {
+    /// `content` es lo que hay en el archivo.
+    pub fn new(path: &str, version: &str, content: String) -> Self {
+        let folder = files::parent(path);
+        let (mentions, text) = if files::is_canvas(path) {
+            (canvas::mentions(&content, folder), canvas::text(&content))
+        } else {
+            (markdown::mentions(&content, folder), content)
+        };
         Self {
             path: path.to_owned(),
             version: version.to_owned(),
-            mentions: markdown::mentions(&text, files::parent(path)),
+            mentions,
             text,
         }
     }
@@ -888,7 +941,7 @@ fn index(conn: &Connection, vault_id: i64, file: &Indexed) -> rusqlite::Result<i
                 vault_id,
                 path,
                 title,
-                key(title),
+                key(files::link_name(path)),
                 key(files::parent(path)),
                 file.version
             ],
@@ -1027,6 +1080,17 @@ pub mod tests {
         let version = vault.read(node.id).unwrap().version;
         let saved = vault.save(node.id, content, Some(&version)).unwrap();
         assert!(matches!(saved, SaveResult::Saved { .. }));
+    }
+
+    impl Workspace {
+        pub fn create(
+            &self,
+            folder: &str,
+            title: Option<&str>,
+            content: &str,
+        ) -> Result<Node, AppError> {
+            self.create_file(folder, title, "md", content)
+        }
     }
 
     #[test]
@@ -1297,6 +1361,8 @@ pub mod tests {
         let sources = ["mi foto.png", "informe [1].pdf"].map(|name| source.0.join(name));
         let mut inserted = vault.attach(node.id, &sources).unwrap();
         inserted.push(vault.attach_bytes(node.id, "Imagen.png", b"png").unwrap());
+        assert_eq!(inserted[0].path, "adjuntos/mi foto.png");
+        let inserted: Vec<String> = inserted.into_iter().map(|file| file.markdown).collect();
         assert_eq!(text(&dir, "adjuntos/mi foto.png"), "png");
 
         let html = vault

@@ -11,7 +11,7 @@ import {
 import { historyField } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { Annotation, Compartment, EditorState, Transaction, type StateEffect } from "@codemirror/state";
-import { EditorView, keymap, placeholder } from "@codemirror/view";
+import { EditorView, keymap, placeholder, tooltips } from "@codemirror/view";
 import { minimalSetup } from "codemirror";
 import type { Vault } from "../vaults/api";
 import { linkedOutline, outline, renderParts, type Heading, type Tag } from "./api";
@@ -47,10 +47,13 @@ export type Suggestion = { title: string; detail: string; insert: string };
 /** Cómo quedó un editor al cerrarse: texto, cursor, deshacer y desplazamiento. */
 export type EditorMemory = { state: unknown; scroll: StateEffect<unknown> };
 
+/** Un texto de un nodo: la nota entera, o una tarjeta de un lienzo. */
+export type TextSource = Pick<NodeDocument, "nodeId" | "getText" | "change" | "subscribe">;
+
 type Props = {
-  ref: Ref<EditorHandle>;
+  ref?: Ref<EditorHandle>;
   vault: Vault;
-  document: NodeDocument;
+  document: TextSource;
   /** Con formato mientras se escribe, o el Markdown tal cual. */
   formatted: boolean;
   /** Cambia cuando cambian otros nodos: los enlaces pueden llevar a otro sitio. */
@@ -186,6 +189,8 @@ export function MarkdownEditor(props: Props) {
       syntax,
       closeBrackets(),
       autocompletion({ override: [suggestNodes, suggestHeadings, suggestTags], icons: false }),
+      // Fuera del editor: en una tarjeta pequeña, las listas no cabrían.
+      tooltips({ parent: document.body }),
       appearance.of(formatted ? withFormat : plainProperties),
       keymap.of([...closeBracketsKeymap, ...completionKeymap]),
       placeholder("Escribe en Markdown. Usa [[ para enlazar otro nodo y $…$ para fórmulas."),

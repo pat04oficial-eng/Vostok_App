@@ -34,14 +34,25 @@ export type Alias = [nodeId: number, alias: string];
 export type Unlinked = { hits: Hit[]; more: boolean };
 /** Lo que rodea a una nota. Las cuentas son del total: puede que no se devuelva todo. */
 export type Context = { backlinks: Hit[]; backlinkCount: number; graph: Graph; neighborCount: number };
+/** Un archivo copiado en la bóveda y el Markdown que lo inserta en la nota. */
+export type Attached = { path: string; markdown: string };
+/** Una tarjeta de un lienzo y lo que enseña. */
+export type CardSource = { type: "text"; text: string } | { type: "file"; file: string; subpath?: string };
+export type CardContent =
+  | { kind: "text"; html: string }
+  | { kind: "note"; id: number; title: string; section: string; html: string }
+  | { kind: "canvas"; id: number; title: string }
+  | { kind: "image" | "file"; path: string }
+  | { kind: "missing" };
 
 export const syncVault = (vaultId: number) => invoke<Contents>("sync_vault", { vaultId });
 export const readNode = (vaultId: number, nodeId: number) =>
   invoke<NodeContent>("read_node", { vaultId, nodeId });
 export const saveNode = (vaultId: number, nodeId: number, content: string, version: string | null) =>
   invoke<SaveResult>("save_node", { vaultId, nodeId, content, version });
-export const createNode = (vaultId: number, folder: string, title: string | null, content = "") =>
-  invoke<VaultNode>("create_node", { vaultId, folder, title, content });
+/** Crea una nota o, con `canvas`, un lienzo. Sin `title` se llama "Sin título". */
+export const createNode = (vaultId: number, folder: string, title: string | null, content: string, canvas: boolean) =>
+  invoke<VaultNode>("create_node", { vaultId, folder, title, content, canvas });
 export const renameNode = (vaultId: number, nodeId: number, title: string) =>
   invoke<Moved>("rename_node", { vaultId, nodeId, title });
 export const moveNode = (vaultId: number, nodeId: number, folder: string) =>
@@ -103,15 +114,17 @@ export const renderParts = (vaultId: number, nodeId: number, parts: string[]) =>
 /** Marca o desmarca la casilla número `index` del texto. `null` si no la tiene. */
 export const toggleTask = (vaultId: number, content: string, index: number) =>
   invoke<string | null>("toggle_task", { vaultId, content, index });
+export const renderCards = (vaultId: number, nodeId: number, cards: CardSource[]) =>
+  invoke<CardContent[]>("render_cards", { vaultId, nodeId, cards });
 export const attachFiles = (vaultId: number, nodeId: number) =>
-  invoke<string[]>("attach_files", { vaultId, nodeId });
+  invoke<Attached[]>("attach_files", { vaultId, nodeId });
 export const openAttachment = (vaultId: number, path: string) =>
   invoke<void>("open_attachment", { vaultId, path });
 
 /** Envía los bytes tal cual, sin pasar por JSON. */
 export async function pasteImage(vaultId: number, nodeId: number, image: File) {
   const extension = image.type.replace("image/", "").replace("svg+xml", "svg");
-  return invoke<string>("paste_image", new Uint8Array(await image.arrayBuffer()), {
+  return invoke<Attached>("paste_image", new Uint8Array(await image.arrayBuffer()), {
     headers: { "vault-id": String(vaultId), "node-id": String(nodeId), extension },
   });
 }

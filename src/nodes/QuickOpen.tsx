@@ -1,23 +1,32 @@
 import { useMemo } from "react";
 import { Picker } from "../ui/Picker";
 import type { Alias, VaultNode } from "./api";
-import { compare, parentOf, score, searchable } from "./tree";
+import { compare, isCanvas, parentOf, score, searchable } from "./tree";
 
 type Props = {
+  /** Para qué se elige. Sin él, para abrirla. */
+  purpose?: { label: string; placeholder: string; hint: string };
   nodes: VaultNode[];
   aliases: Alias[];
   /** Ids de los últimos abiertos, del más reciente al más antiguo. */
   recent: number[];
   onOpen: (nodeId: number, newTab: boolean) => void;
-  onCreate: (title: string) => void;
+  /** Con él también se ofrece crear la que no existe. */
+  onCreate?: (title: string) => void;
   onClose: () => void;
 };
 
 /** Una nota, encontrada quizá por un alias, o el nombre de una que se puede crear. */
 type Found = { node: VaultNode; alias?: string } | { create: string };
 
+const OPEN = {
+  label: "Abrir nota",
+  placeholder: "Abrir o crear una nota…",
+  hint: "Enter abre · Ctrl+Enter abre en otra pestaña · Esc cierra",
+};
+
 /** Abre una nota escribiendo parte de su nombre o de su carpeta. */
-export function QuickOpen({ nodes, aliases, recent, onOpen, onCreate, onClose }: Props) {
+export function QuickOpen({ purpose = OPEN, nodes, aliases, recent, onOpen, onCreate, onClose }: Props) {
   const all = useMemo(() => {
     const entry = (node: VaultNode, alias?: string) => ({
       node,
@@ -55,25 +64,25 @@ export function QuickOpen({ nodes, aliases, recent, onOpen, onCreate, onClose }:
         .filter(({ node }) => !seen.has(node.id) && seen.add(node.id));
       const title = query.trim();
       const exists = found.some(({ node }) => searchable(node.title) === searchable(title));
-      return title && !exists ? [...found, { create: title }] : found;
+      return title && !exists && onCreate ? [...found, { create: title }] : found;
     };
     // `recent` llega como una lista nueva cada vez.
   }, [all, recent.join()]);
 
   return (
     <Picker
-      label="Abrir nota"
-      placeholder="Abrir o crear una nota…"
-      hint="Enter abre · Ctrl+Enter abre en otra pestaña · Esc cierra"
+      {...purpose}
+      empty="No hay ninguna con ese nombre."
       search={search}
       keyOf={(found) => ("node" in found ? found.node.id : "new")}
-      onChoose={(found, newTab) => ("node" in found ? onOpen(found.node.id, newTab) : onCreate(found.create))}
+      onChoose={(found, newTab) => ("node" in found ? onOpen(found.node.id, newTab) : onCreate?.(found.create))}
       onClose={onClose}
     >
       {(found) =>
         "node" in found ? (
           <>
             <span>{found.alias ?? found.node.title}</span>
+            {isCanvas(found.node.path) && <small className="badge">lienzo</small>}
             <small>{found.alias ? `→ ${found.node.title}` : parentOf(found.node.path)}</small>
           </>
         ) : (

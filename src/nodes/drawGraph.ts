@@ -2,8 +2,9 @@ import ForceGraph, { type LinkObject, type NodeObject } from "force-graph";
 import type { Graph } from "./api";
 import { SLOTS } from "./MapColors";
 import { separate, type Box } from "./separate";
+import { isCanvas } from "./tree";
 
-type GraphNode = NodeObject & { id: number; title: string; radius: number; box: Box };
+type GraphNode = NodeObject & { id: number; title: string; isCanvas: boolean; radius: number; box: Box };
 type GraphLink = LinkObject<GraphNode>;
 
 /** Cómo quedó el mapa al cerrarse. Con los mismos nodos y enlaces se vuelve a mostrar igual. */
@@ -56,12 +57,13 @@ export function drawGraph(
   const labelSize = alwaysLabeled ? LABEL_SIZE : LABEL_SIZE / LABELED_FROM_ZOOM;
   const ruler = document.createElement("canvas").getContext("2d")!;
   ruler.font = `${labelSize}px ${colors.font}`;
-  const nodes: GraphNode[] = data.nodes.map(({ id, title }) => {
+  const nodes: GraphNode[] = data.nodes.map(({ id, title, path }) => {
     const radius = 4 + 1.5 * Math.sqrt(neighbors.get(id)!.size);
     return {
       ...previous?.positions.get(id),
       id,
       title,
+      isCanvas: isCanvas(path),
       radius,
       // Con muchos nodos, reservar sitio también para los nombres tardaría demasiado en ordenarse.
       box: small
@@ -93,20 +95,24 @@ export function drawGraph(
     .linkDirectionalArrowRelPos(1)
     .nodeCanvasObject((node, canvas, scale) => {
       const { x = 0, y = 0, id, radius, title } = node;
+      // Los lienzos son cuadrados.
+      const shape = (radius: number) => {
+        canvas.beginPath();
+        if (node.isCanvas) canvas.rect(x - radius * 0.9, y - radius * 0.9, radius * 1.8, radius * 1.8);
+        else canvas.arc(x, y, radius, 0, 2 * Math.PI);
+      };
       canvas.globalAlpha = isDimmed(id) ? 0.25 : 1;
       const slot = slotOf(id);
       const marked = id === currentId() || id === hovered;
       canvas.fillStyle = slot !== undefined ? colors.tags[slot] : marked ? colors.accent : colors.node;
-      canvas.beginPath();
-      canvas.arc(x, y, radius, 0, 2 * Math.PI);
+      shape(radius);
       canvas.fill();
       const ringed = marked && slot !== undefined;
       if (ringed) {
         // Con color propio, el nodo en uso se señala con un anillo.
         canvas.strokeStyle = colors.accent;
         canvas.lineWidth = 2.5;
-        canvas.beginPath();
-        canvas.arc(x, y, radius + 2.5, 0, 2 * Math.PI);
+        shape(radius + 2.5);
         canvas.stroke();
       }
       if (alwaysLabeled || scale >= LABELED_FROM_ZOOM || id === hovered) {

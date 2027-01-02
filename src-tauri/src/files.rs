@@ -14,6 +14,9 @@ use percent_encoding::percent_decode_str;
 
 use crate::{error::AppError, links::key};
 
+/// Extensión de los lienzos.
+pub const CANVAS: &str = "canvas";
+
 /// Carpeta de la bóveda donde se copian las imágenes y documentos insertados.
 pub const ATTACHMENTS: &str = "adjuntos";
 
@@ -36,6 +39,15 @@ fn has_extension(path: &str, extensions: &[&str]) -> bool {
 
 pub fn is_image(path: &str) -> bool {
     has_extension(path, IMAGES)
+}
+
+pub fn is_canvas(path: &str) -> bool {
+    has_extension(path, &[CANVAS])
+}
+
+/// Las notas y los lienzos: lo que Vostok abre, busca y relaciona.
+pub fn is_node(path: &str) -> bool {
+    has_extension(path, &["md"]) || is_canvas(path)
 }
 
 pub fn opens_directly(path: &str) -> bool {
@@ -104,7 +116,7 @@ pub fn current_version(path: &Path) -> io::Result<Option<String>> {
 
 #[derive(Default)]
 pub struct Scan {
-    /// Todos los `.md` con su huella.
+    /// Todas las notas y los lienzos, con su huella.
     pub nodes: HashMap<String, String>,
     pub folders: Vec<String>,
 }
@@ -136,7 +148,7 @@ pub fn scan(root: &Path) -> io::Result<Scan> {
             if metadata.is_dir() {
                 pending.push((entry.path(), format!("{path}/")));
                 found.folders.push(path);
-            } else if metadata.is_file() && has_extension(&name, &["md"]) {
+            } else if metadata.is_file() && is_node(&name) {
                 found.nodes.insert(path, version(&metadata));
             }
         }
@@ -209,6 +221,16 @@ pub fn title(path: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(title, _)| title)
 }
 
+/// Cómo se llama un nodo dentro de `[[...]]`. Los lienzos llevan su extensión, igual que en
+/// Obsidian: así no se confunden con una nota del mismo nombre.
+pub fn link_name(path: &str) -> &str {
+    if is_canvas(path) {
+        name(path)
+    } else {
+        title(path)
+    }
+}
+
 pub fn join(folder: &str, name: &str) -> String {
     if folder.is_empty() {
         name.to_owned()
@@ -234,12 +256,16 @@ pub fn inside<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
 /// `folder`. `None` si es absoluto, lleva protocolo o sale de la bóveda.
 pub fn resolve(folder: &str, link: &str) -> Option<String> {
     let link = link.split(['#', '?']).next().unwrap_or_default();
-    let link = percent_decode_str(link).decode_utf8().ok()?;
-    if link.is_empty() || link.starts_with('/') || link.contains([':', '\\', '\0']) {
+    relative(folder, &percent_decode_str(link).decode_utf8().ok()?)
+}
+
+/// Como `resolve`, para una ruta escrita tal cual.
+pub fn relative(folder: &str, path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with('/') || path.contains([':', '\\', '\0']) {
         return None;
     }
     let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
-    for part in link.split('/') {
+    for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." => {

@@ -1,22 +1,21 @@
-import { useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type Ref, type RefObject } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import type { Vault } from "../vaults/api";
-import { attachFiles, pasteImage, readNode, type Fragment, type Tag, type VaultNode } from "./api";
-import type { NodeDocument, SaveState } from "./document";
+import { attachFiles, pasteImage, type Attached, type Fragment, type Tag, type VaultNode } from "./api";
+import type { NodeDocument } from "./document";
 import type { Mode } from "./layout";
 import { MarkdownEditor, type EditorHandle, type EditorMemory, type Suggestion } from "./MarkdownEditor";
 import { MarkdownView } from "./MarkdownView";
+import { NodeHeader, SaveStatus, type HeaderActions } from "./NodeHeader";
+import type { LinkActions } from "./page";
 import { mergeProperties, readProperties } from "./properties";
 import { PropertiesPanel } from "./PropertiesPanel";
-import { parentOf } from "./tree";
-import { VersionsDialog } from "./VersionsDialog";
 
 /** Lo que recuerda una pestaña de un nodo mientras no se ve. */
 export type NodeMemory = { editor?: EditorMemory; readerTop?: number };
 
+type WritingActions = Pick<EditorHandle, "startLink" | "highlight" | "comment" | "insertCallout">;
 /** Lo que se le puede pedir a la nota que se está viendo. Lo que escribe, solo al editarla. */
-export type NodeActions = Pick<EditorHandle, "startLink" | "highlight" | "comment" | "insertCallout"> & {
-  rename: () => void;
-  showVersions: () => void;
+export type NodeActions = HeaderActions & WritingActions & {
   addProperty: () => void;
   attach: () => void;
   insert: (text: string) => void;
@@ -49,12 +48,9 @@ type Props = {
   target: Fragment | null;
   onRevealed: () => void;
   onModeChange: (mode: Mode) => void;
-  onOpen: (nodeId: number, newTab: boolean, section?: string) => void;
-  onCreate: (path: string) => void;
-  onTag: (tag: string) => void;
+  linkActions: LinkActions;
   onRename: (title: string) => Promise<boolean>;
   onDelete: () => void;
-  onError: (message: string) => void;
 };
 
 export function NodeView({
@@ -72,19 +68,15 @@ export function NodeView({
   target,
   onRevealed,
   onModeChange,
-  onOpen,
-  onCreate,
-  onTag,
+  linkActions,
   onRename,
   onDelete,
-  onError,
 }: Props) {
-  const state = useSyncExternalStore(doc.subscribe, doc.getState);
+  const { onTag, onError } = linkActions;
   const editor = useRef<EditorHandle>(null);
-  const title = useRef<HTMLInputElement>(null);
+  const header = useRef<HeaderActions>(null);
   const [inserting, setInserting] = useState(false);
   const [addingProperty, setAddingProperty] = useState(false);
-  const [versions, setVersions] = useState(false);
 
   useEffect(() => {
     if (!target || mode === "read") return;
@@ -92,11 +84,11 @@ export function NodeView({
     onRevealed();
   }, [target, mode]);
 
-  async function insert(load: () => Promise<string[]>) {
+  async function insert(load: () => Promise<Attached[]>) {
     setInserting(true);
     try {
-      const markdown = await load();
-      if (markdown.length > 0) editor.current?.insert(markdown.join("\n"));
+      const files = await load();
+      if (files.length > 0) editor.current?.insert(files.map(({ markdown }) => markdown).join("\n"));
     } catch (e) {
       onError(String(e));
     } finally {
@@ -107,8 +99,7 @@ export function NodeView({
   const attach = () => void insert(() => attachFiles(vault.id, node.id));
 
   useImperativeHandle(ref, () => ({
-    rename: () => title.current!.select(),
-    showVersions: () => setVersions(true),
+    ...header.current!,
     addProperty: () => setAddingProperty(true),
     startLink: (embedded) => editor.current!.startLink(embedded),
     highlight: () => editor.current!.highlight(),
@@ -122,33 +113,23 @@ export function NodeView({
     },
   }));
 
-  async function loadFromDisk() {
-    try {
-      doc.load(await readNode(vault.id, node.id));
-    } catch (e) {
-      onError(String(e));
-    }
-  }
-
-  const folder = parentOf(node.path);
-
-  const linkActions = { onOpen, onCreate, onTag, onError };
   const properties = (
     <PropertiesPanel document={doc} adding={addingProperty} onAdding={setAddingProperty} onTag={onTag} />
   );
 
   return (
     <section className="node">
-      {folder && <p className="node-folder hint">{folder.split("/").join(" / ")}</p>}
-      <header className="node-header">
-        <TitleInput
-          key={node.title}
-          ref={title}
-          title={node.title}
-          autoFocus={isNew}
-          onRename={onRename}
-          onDone={() => editor.current?.focus()}
-        />
+      <NodeHeader
+        ref={header}
+        vaultId={vault.id}
+        node={node}
+        document={doc}
+        isNew={isNew}
+        onRename={onRename}
+        onNamed={() => editor.current?.focus()}
+        onDelete={onDelete}
+        onError={onError}
+      >
         <div className="segmented" role="group" aria-label="Modo">
           {MODES.map(([value, label, title]) => (
             <button
@@ -162,50 +143,7 @@ export function NodeView({
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          className="icon-button"
-          title="Versiones anteriores"
-          aria-label="Versiones anteriores"
-          onClick={() => setVersions(true)}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4.5 9a8 8 0 1 1-.5 3M4 4.5V9h4.5M12 8v4.5l3 2" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          title="Eliminar nodo"
-          aria-label="Eliminar nodo"
-          onClick={onDelete}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5" />
-          </svg>
-        </button>
-      </header>
-
-      {versions && (
-        <VersionsDialog
-          vaultId={vault.id}
-          node={node}
-          document={doc}
-          onClose={() => setVersions(false)}
-          onError={onError}
-        />
-      )}
-      {state === "conflict" && (
-        <div className="notice" role="alert">
-          <p>Este archivo cambió fuera de Vostok mientras lo editabas. ¿Qué versión quieres conservar?</p>
-          <button type="button" onClick={() => void loadFromDisk()}>
-            La del disco
-          </button>
-          <button type="button" onClick={() => void doc.overwrite()}>
-            La que tengo aquí
-          </button>
-        </div>
-      )}
+      </NodeHeader>
 
       {mode !== "read" ? (
         <>
@@ -225,7 +163,7 @@ export function NodeView({
                 Añadir propiedad
               </button>
             )}
-            <SaveStatus state={state} />
+            <SaveStatus document={doc} />
           </div>
           {mode === "edit" && properties}
           <MarkdownEditor
@@ -259,61 +197,4 @@ export function NodeView({
       )}
     </section>
   );
-}
-
-type TitleProps = {
-  ref: RefObject<HTMLInputElement | null>;
-  title: string;
-  autoFocus: boolean;
-  onRename: (title: string) => Promise<boolean>;
-  onDone: () => void;
-};
-
-function TitleInput({ ref, title, autoFocus, onRename, onDone }: TitleProps) {
-  const [value, setValue] = useState(title);
-
-  useEffect(() => {
-    if (autoFocus) ref.current?.select();
-  }, []);
-
-  async function commit() {
-    const name = value.trim();
-    if (name === title) return setValue(title);
-    if (!name || !(await onRename(name))) setValue(title);
-  }
-
-  return (
-    <input
-      ref={ref}
-      className="node-title"
-      aria-label="Nombre del nodo"
-      value={value}
-      maxLength={120}
-      autoComplete="off"
-      onChange={(e) => setValue(e.target.value)}
-      onBlur={() => void commit()}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          // Sin esto, el editor recibe el foco a tiempo de añadir un salto de línea.
-          e.preventDefault();
-          e.currentTarget.blur();
-          onDone();
-        } else if (e.key === "Escape") {
-          setValue(title);
-        }
-      }}
-    />
-  );
-}
-
-function SaveStatus({ state }: { state: SaveState }) {
-  if (typeof state === "object") {
-    return (
-      <span className="error save-status" role="alert">
-        Sin guardar: {state.error}
-      </span>
-    );
-  }
-  const text = { saved: "Guardado", pending: "Guardando…", conflict: "Sin guardar" }[state];
-  return <span className="hint save-status">{text}</span>;
 }

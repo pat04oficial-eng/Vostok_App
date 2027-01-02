@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type 
 import { trackDrag } from "../ui/drag";
 import { Menu, type MenuItem } from "../ui/Menu";
 import { VirtualList } from "../ui/VirtualList";
-import { folderKey, isInside, nameOf, parentOf, type Row } from "./tree";
+import { folderKey, isCanvas, isInside, nameOf, parentOf, type Row } from "./tree";
 
 type Props = {
   rows: Row[];
@@ -146,6 +146,11 @@ export function FileTree(props: Props) {
       onDrop(x, y) {
         const target = folderAt(x, y);
         if (target !== null) onMove(row, target);
+        // Lo que hay debajo puede ser un lienzo.
+        else if (row.node) {
+          const detail = { node: row.node, x, y };
+          document.elementFromPoint(x, y)?.dispatchEvent(new CustomEvent("dropnode", { bubbles: true, detail }));
+        }
       },
       onEnd() {
         clearTimeout(expandTimer);
@@ -209,6 +214,7 @@ export function FileTree(props: Props) {
               ) : (
                 <span>{nameOfRow(row)}</span>
               )}
+              {row.node && isCanvas(row.node.path) && <small className="badge">lienzo</small>}
             </div>
           );
         }}

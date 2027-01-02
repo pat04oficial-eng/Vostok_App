@@ -1,4 +1,5 @@
-//! Menciones sin enlazar: notas que nombran a otra, o a uno de sus alias, sin enlazarla.
+//! Menciones sin enlazar: notas que nombran a otra, o a uno de sus alias, sin enlazarla. Los
+//! lienzos no cuentan: el enlace se escribe en el texto de una nota.
 
 use std::ops::Range;
 
@@ -165,7 +166,8 @@ impl Workspace {
         let mut candidates: Vec<Node> = self.db.with(|conn| {
             conn.prepare_cached(
                 "SELECT n.id, n.title, n.path FROM node_text JOIN nodes n ON n.id = node_text.rowid
-                 WHERE n.vault_id = ?1 AND node_text MATCH ?2 AND n.id <> ?3 LIMIT ?4",
+                 WHERE n.vault_id = ?1 AND node_text MATCH ?2 AND n.id <> ?3
+                 AND n.path NOT LIKE '%.canvas' LIMIT ?4",
             )?
             .query_map(
                 params![
@@ -185,7 +187,7 @@ impl Workspace {
         let mut hits = Vec::new();
         for batch in candidates.chunks(READ_AT_ONCE) {
             let found = in_parallel(batch, |node| {
-                let text = self.text_to_index(&node.path);
+                let text = self.small_text(&node.path);
                 let found = find(&text, &names);
                 fragments(
                     &text,
@@ -248,10 +250,11 @@ impl Workspace {
 
     /// La forma más corta de enlazar un nodo desde una nota de `folder`.
     fn link_to(&self, node: &Node, folder: &str) -> Result<Option<String>, AppError> {
-        let name = key(&node.title);
+        let title = files::link_name(&node.path);
+        let name = key(title);
         let places = &self.places([name.as_str()])?[&name];
-        let full = files::join(files::parent(&node.path), &node.title);
-        let ways = [node.title.clone(), full.clone(), format!("/{full}")];
+        let full = files::join(files::parent(&node.path), title);
+        let ways = [title.to_owned(), full.clone(), format!("/{full}")];
         Ok(ways.into_iter().find(|written| {
             Link::wiki(written)
                 .filter(|link| link.name == name)

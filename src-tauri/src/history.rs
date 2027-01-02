@@ -14,8 +14,10 @@ use tauri::State;
 
 use crate::{
     auth::Session,
+    canvas,
     db::Db,
     error::AppError,
+    files,
     links::key,
     nodes::{MAX_INDEXED_BYTES, Workspace, in_vault, lock_files},
     search::Part,
@@ -72,7 +74,7 @@ pub enum Line {
 
 #[derive(Debug, Serialize)]
 pub struct Comparison {
-    /// El texto entero de la versión.
+    /// La versión entera, para restaurarla.
     text: String,
     lines: Vec<Line>,
     /// Hay más cambios de los que se devuelven.
@@ -102,7 +104,13 @@ pub async fn compare_version(
 ) -> Result<Comparison, AppError> {
     in_vault(db, session, vault_id, move |vault| {
         let text = vault.version_text(node_id, version_id)?;
-        Ok(compare(text, &content))
+        Ok(if files::is_canvas(&vault.node(node_id)?.path) {
+            // Se compara lo que dicen las tarjetas, no cómo está escrito el archivo.
+            let compared = compare(canvas::text(&text), &canvas::text(&content));
+            Comparison { text, ..compared }
+        } else {
+            compare(text, &content)
+        })
     })
     .await
 }

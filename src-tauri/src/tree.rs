@@ -12,6 +12,7 @@ use tauri::State;
 
 use crate::{
     auth::Session,
+    canvas,
     db::Db,
     error::AppError,
     files,
@@ -187,7 +188,7 @@ impl Relocation<'_> {
             return self.moved_file(written);
         };
         let moved = self.moves.get(&id);
-        let renamed = moved.is_some_and(|m| files::title(&m.from) != files::title(&m.to));
+        let renamed = moved.is_some_and(|m| files::link_name(&m.from) != files::link_name(&m.to));
         if !renamed && self.reaches(&link, to, id) {
             return None;
         }
@@ -200,7 +201,7 @@ impl Relocation<'_> {
                 .path
                 .as_str(),
         };
-        let title = files::title(path);
+        let title = files::link_name(path);
         let full = files::join(files::parent(path), title);
         // Se queda con la forma más parecida a la que eligió quien lo escribió.
         let same_style = match written.rsplit_once('/') {
@@ -223,6 +224,16 @@ impl Relocation<'_> {
         };
         let still_valid = files::resolve(to, written).is_some_and(|path| path == new);
         (!still_valid).then(|| files::link_to(to, &new))
+    }
+
+    /// Nueva ruta del archivo de una tarjeta, o `None` si sigue en su sitio.
+    fn card(&self, written: &str) -> Option<String> {
+        let old = files::relative("", written)?;
+        let node = Link::file(&old).and_then(|link| self.target(&link, ""));
+        match node.and_then(|id| self.moves.get(&id)) {
+            Some(moved) => Some(moved.to.clone()),
+            None => self.moved_file(&old),
+        }
     }
 
     /// Permite no releer las notas en las que no hay nada que cambiar.
@@ -248,7 +259,12 @@ impl Workspace {
         let _files = lock_files();
         let title = files::validate_title(title)?;
         let node = self.node(id)?;
-        let path = files::join(files::parent(&node.path), &format!("{title}.md"));
+        let extension = if files::is_canvas(&node.path) {
+            files::CANVAS
+        } else {
+            "md"
+        };
+        let path = files::join(files::parent(&node.path), &format!("{title}.{extension}"));
         self.relocate_node(node, path)
     }
 
@@ -318,7 +334,7 @@ impl Workspace {
         }
     }
 
-    fn rename_folder(&self, path: &str, name: &str) -> Result<Moved, AppError> {
+    pub fn rename_folder(&self, path: &str, name: &str) -> Result<Moved, AppError> {
         let name = files::validate_title(name)?;
         let to = files::join(files::parent(path), name);
         self.relocate_folder(path, to)
@@ -397,7 +413,7 @@ impl Workspace {
         rename: impl FnOnce() -> io::Result<()>,
     ) -> Result<Vec<String>, AppError> {
         let sources = self.sources_affected_by(moves, folder.map(|(from, _)| from))?;
-        let titles: Vec<String> = moves.iter().map(|m| key(files::title(&m.to))).collect();
+        let titles: Vec<String> = moves.iter().map(|m| key(files::link_name(&m.to))).collect();
         let names = || {
             let linked = sources.values().flat_map(|source| &source.links);
             linked
@@ -425,7 +441,7 @@ impl Workspace {
                 .execute(params![
                     to,
                     title,
-                    key(title),
+                    key(files::link_name(to)),
                     key(files::parent(to)),
                     id
                 ])?;
@@ -484,10 +500,15 @@ impl Workspace {
     ) -> Result<(Indexed, bool), AppError> {
         let (from, to) = (files::parent(&source.path), files::parent(path));
         let NodeContent { content, version } = self.read_file(path)?;
-        let rewrite = markdown::rewrite(&content, |link| match link {
+        let link = |link: Written<'_>| match link {
             Written::Wiki(written) => relocation.wiki(written, from, to),
             Written::File(written) => relocation.file(written, from, to),
-        });
+        };
+        let rewrite = if files::is_canvas(path) {
+            canvas::rewrite(&content, |file| relocation.card(file), link)
+        } else {
+            markdown::rewrite(&content, link)
+        };
         let file = match rewrite.text {
             Some(text) => self.write_file(path, &text)?,
             // El texto sirve igual, pero sus rutas relativas parten ahora de otra carpeta.
@@ -508,7 +529,7 @@ impl Workspace {
         let names: BTreeSet<String> = moves
             .iter()
             .flat_map(|m| [&m.from, &m.to])
-            .map(|path| key(files::title(path)))
+            .map(|path| key(files::link_name(path)))
             .collect();
 
         let mut sources: BTreeMap<i64, Source> = BTreeMap::new();
@@ -558,11 +579,7 @@ impl Workspace {
                 let entry = entry?;
                 if entry.file_type()?.is_dir() {
                     pending.push(entry.path());
-                } else if entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-                {
+                } else if files::is_node(&entry.file_name().to_string_lossy()) {
                     contents.nodes += 1;
                 } else {
                     contents.files += 1;
